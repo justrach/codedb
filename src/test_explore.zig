@@ -100,6 +100,42 @@ test "issue-725: scoped edges resolve imports and skip same-language ambiguity" 
     try testing.expectEqual(@as(usize, 0), ambiguous_edges.items.len);
 }
 
+test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
+    const body =
+        \\fn parse<'a>(src: &'a str) -> Token<'a> {
+        \\    let t = lex(src);
+        \\    finish(t)
+        \\}
+    ;
+    const callees = try codegraph.extractCallees(testing.allocator, body);
+    defer testing.allocator.free(callees);
+    var found_lex = false;
+    var found_finish = false;
+    for (callees) |c| {
+        if (std.mem.eql(u8, c.name, "lex")) found_lex = true;
+        if (std.mem.eql(u8, c.name, "finish")) found_finish = true;
+    }
+    try testing.expect(found_lex);
+    try testing.expect(found_finish);
+
+    const funcs = [_]codegraph.FuncInput{
+        .{ .id = 0, .body = body, .path = "src/lib.rs" },
+        .{ .id = 1, .body = "", .path = "src/lib.rs" },
+    };
+    const paths = [_][]const u8{ "src/lib.rs", "src/lib.rs" };
+    const groups = [_]u8{ 1, 1 };
+    const lex_ids = [_]codegraph.NodeId{1};
+    var resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+    defer resolve.deinit();
+    try resolve.put("lex", &lex_ids);
+    var edges = try codegraph.buildEdgesScoped(testing.allocator, &funcs, &resolve, &paths, &groups, false);
+    defer edges.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), edges.items.len);
+    var approx = try codegraph.buildEdgesApproximate(testing.allocator, &funcs, &resolve, &groups, false);
+    defer approx.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), approx.items.len);
+}
+
 test "issue-725: scoped edges prefer the longest exact import qualifier" {
     const imports = [_]codegraph.ImportBinding{
         .{ .alias = "zigrep", .target_path = "zigrep/src/root.zig" },
