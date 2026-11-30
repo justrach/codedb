@@ -900,7 +900,7 @@ main() {
     printf "  ${Y}Windows detected${N} — codedb has a native Windows x86_64 binary.\n"
     printf "  This Bash installer is for macOS/Linux. Run this in PowerShell:\n"
     echo ""
-    printf "    ${C}irm https://raw.githubusercontent.com/justrach/codedb/v0.2.5833/install/install.ps1 | iex${N}\n"
+    printf "    ${C}irm https://raw.githubusercontent.com/justrach/codedb/v0.2.5865/install/install.ps1 | iex${N}\n"
     echo ""
     printf "  Use ${G}WSL2${N} only if you want the Linux binary inside WSL.\n"
     echo ""
