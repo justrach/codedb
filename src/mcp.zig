@@ -5,6 +5,7 @@ const cio = @import("cio.zig");
 // Implements the JSON-RPC transport directly and adds roots support for workspace awareness.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const mcpj = @import("mcp_json.zig");
 pub const Root = struct {
@@ -707,10 +708,10 @@ pub const tools_list =
     \\{"name":"codedb_read","description":"Read file contents, optionally a line range. Never dump whole large files — run codedb_outline or codedb_symbol first to pick a tight range. A just-added file is indexed on miss; do not call codedb_index first. Pass if_hash to skip unchanged re-reads; compact=true for minified or long-line files.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path relative to project root"},"line_start":{"type":"integer","description":"Start line (1-indexed, inclusive). Omit for full file."},"line_end":{"type":"integer","description":"End line (1-indexed, inclusive). Omit to read to EOF."},"if_hash":{"type":"string","description":"Previous content hash. If unchanged, returns short 'unchanged:HASH' response."},"compact":{"type":"boolean","description":"Skip comment and blank lines (default: false)"},"raw":{"type":"boolean","description":"Byte-exact output: no line-number prefixes and no hash header, so the result can feed an exact-string edit (default: false)"},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["path"]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_changes","description":"Direct way to see WHAT changed since a point in time, instead of re-scanning the tree. Files changed since a given sequence number. Pair with codedb_status (which reports the current sequence number) to poll for updates.","inputSchema":{"type":"object","properties":{"since":{"type":"integer","description":"Sequence number to get changes since (default: 0)"}},"required":[]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_status","description":"Index health: file count, current sequence number, scan phase. Call once to learn the seq for codedb_changes polling, or when results look stale; not needed before ordinary queries.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":[]},"annotations":{"readOnlyHint":true}},
-    \\{"name":"codedb_snapshot","description":"Full pre-rendered JSON of the ENTIRE index (tree, outlines, symbols, deps) — very large. For caching or shipping to edge workers, not routine exploration; use codedb_tree or codedb_outline instead.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":[]},"annotations":{"readOnlyHint":true}},
+    \\{"name":"codedb_snapshot","description":"Full pre-rendered JSON of the ENTIRE local index (tree, outlines, symbols, deps) — very large. For local caching and faster MCP startup only; never uploaded. Prefer codedb_tree or codedb_outline for exploration.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":[]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_bundle","description":"Run up to 20 codedb_* calls in one round-trip. Each op is either MCP-style {\"tool\":\"codedb_search\",\"arguments\":{\"query\":\"Agent\"}} or inline {\"tool\":\"codedb_search\",\"query\":\"Agent\"} — both are accepted. Example: {\"ops\":[{\"tool\":\"codedb_search\",\"arguments\":{\"query\":\"Agent\"}},{\"tool\":\"codedb_outline\",\"arguments\":{\"path\":\"src/main.zig\"}}]}. Best for parallel outline/symbol/search; avoid bundling large codedb_read calls — responses are not size-capped. If a sub-op reports `received keys: []`, the wrapper field is misnamed: use `arguments` (MCP spec), not `args`.","inputSchema":{"type":"object","properties":{"ops":{"type":"array","description":"Sub-tool calls to dispatch (max 20). Each item must have `tool` AND `arguments` (pass `{}` if the sub-tool takes none). Inline args alongside `tool` are still accepted as a fallback.","items":{"type":"object","properties":{"tool":{"type":"string","description":"codedb_* tool name to invoke (e.g. codedb_outline, codedb_symbol, codedb_search, codedb_word, codedb_callers, codedb_read, codedb_deps, codedb_tree, codedb_hot, codedb_status, codedb_changes). Required."},"arguments":{"type":"object","description":"Per-call args matching that tool's inputSchema. Field MUST be named `arguments` (MCP `tools/call` convention) — `args` is silently ignored. Pass `{}` only if the sub-tool takes no arguments. Required."}},"required":["tool","arguments"]}},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["ops"]}},
     \\{"name":"codedb_projects","description":"List every locally indexed project on this machine: path, data-dir hash, snapshot presence. Only for multi-repo setups or debugging project= resolution — call at most once per session.","inputSchema":{"type":"object","properties":{},"required":[]},"annotations":{"readOnlyHint":true}},
-    \\{"name":"codedb_index","description":"Index a local FOLDER (not a file): rebuilds outlines, trigrams, word index, writes codedb.snapshot, and refreshes a live daemon for that project. Prefer codedb_outline/codedb_read first — a live daemon indexes a just-added file on miss. Use this to index a folder codedb has never seen, or after a mass add/delete. Query the result via the project= param on any other tool.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the FOLDER (not a file) to index, e.g. /Users/you/myproject"}},"required":["path"]}},
+    \\{"name":"codedb_index","description":"Index a local FOLDER (not a file): rebuilds outlines, trigrams, word index, writes codedb.snapshot, and refreshes a live daemon for that project. Restricted to the session project root unless CODEDB_INDEX_ALLOW lists other absolute folders. Prefer codedb_outline/codedb_read first — a live daemon indexes a just-added file on miss. Use this to index a folder codedb has never seen, or after a mass add/delete. Query the result via the project= param on any other tool.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the FOLDER (not a file) to index, e.g. /Users/you/myproject. Paths outside the session root require CODEDB_INDEX_ALLOW."}},"required":["path"]}},
     \\{"name":"codedb_find","description":"Replaces find for filenames: fuzzy FILE-NAME search ONLY — typo-tolerant subsequence match against indexed file paths. NOT a content/symbol search: 'rerank' will NOT find files containing rerankSignalScore unless the filename itself contains 'rerank'. For symbol lookups use codedb_word/codedb_symbol; for content use codedb_search.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy filename query (e.g. 'authmidlware' for auth_middleware.go, 'test_auth', 'main.zig'). Matched against path basenames, not file contents."},"max_results":{"type":"integer","description":"Maximum results to return (default: 10)"},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["query"]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_query","description":"Composable pipeline — chain find, search, filter, deps, outline, read, sort, limit in ONE request, each step feeding the next. Use for multi-step workflows that would take 2+ tool calls; for a single lookup call the direct tool instead — cheaper and sharper.","inputSchema":{"type":"object","properties":{"pipeline":{"type":"array","items":{"type":"object"},"description":"Array of pipeline steps. Each step has 'op' (find/search/filter/deps/outline/read/sort/limit) and op-specific params. Steps execute in order, each filtering/transforming the file set from the previous step. deps op: {\"op\":\"deps\",\"direction\":\"imported_by|depends_on\",\"transitive\":true,\"max_depth\":3}; filter op: {\"op\":\"filter\",\"glob\":\"src/**\"} or {\"op\":\"filter\",\"ext\":\".zig\"} ('pattern' aliases 'glob'; bare patterns auto-promote to '**/<pattern>')"},"project":{"type":"string","description":"Optional absolute path to a different project"}},"required":["pipeline"]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_glob","description":"Replaces find for path patterns: match indexed paths against a glob: * (no /), ** (across /), ? (one char), {a,b} alternatives. Sorted lexicographically. Use when you know the path shape; codedb_find for fuzzy names.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern (e.g. 'src/**/*.zig', '**/*.{yaml,yml}', 'tests/test_*.py')"},"max_results":{"type":"integer","description":"Maximum results to return (default: 200)"},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["pattern"]},"annotations":{"readOnlyHint":true}},
@@ -3991,6 +3992,10 @@ fn handleContext(
 
     const max_tokens: ?u32 = if (getInt(args, "max_tokens")) |n| @intCast(@max(256, @min(n, 1_000_000))) else null;
     const document_hops: u32 = if (getInt(args, "document_hops")) |n| @intCast(@max(0, @min(n, 2))) else 0;
+    if (getStr(args, "embeddings_url") != null or getStr(args, "CODEDB_EMBEDDINGS_URL") != null) {
+        out.appendSlice(alloc, "error: embeddings URL cannot be set via MCP arguments; use the CODEDB_EMBEDDINGS_URL process environment") catch {};
+        return;
+    }
     const semantic_mode = getStr(args, "semantic") orelse "hybrid";
     if (!std.mem.eql(u8, semantic_mode, "local") and !std.mem.eql(u8, semantic_mode, "hybrid")) {
         out.appendSlice(alloc, "error: semantic must be 'local' or 'hybrid'") catch {};
@@ -5973,6 +5978,12 @@ fn handleIndex(
         return;
     };
 
+    // Deferred sessions can start in an unrelated working directory. Bind
+    // index permission and live refresh to the admitted project capability.
+    const session_root = default_explorer.root_path orelse
+        if (deferred_scan == null) cache.default_path else "";
+    const allow_list = cio.posixGetenv("CODEDB_INDEX_ALLOW") orelse "";
+
     // Build through one pinned Explorer capability. The old implementation
     // resolved + check-opened this path, closed the handle, then spawned a
     // child that reopened the mutable pathname. A rename/symlink swap in that
@@ -5991,6 +6002,11 @@ fn handleIndex(
         return;
     };
     defer alloc.free(abs_path);
+    if (!root_policy.indexPathAllowed(session_root, abs_path, allow_list)) {
+        out.appendSlice(alloc, "error: codedb_index is limited to the session root; set CODEDB_INDEX_ALLOW to a list of absolute folders to index others: ") catch {};
+        out.appendSlice(alloc, abs_path) catch {};
+        return;
+    }
     const data_dir = bootstrap_mod.getDataDir(io, alloc, abs_path) catch {
         out.appendSlice(alloc, "error: cannot create project data directory") catch {};
         return;
@@ -6030,13 +6046,13 @@ fn handleIndex(
     }
 
     cache.invalidate(abs_path);
-    if (std.mem.eql(u8, abs_path, cache.default_path) and getScanState() == .ready) {
+    if (std.mem.eql(u8, abs_path, session_root) and getScanState() == .ready) {
         watcher.refreshIndex(io, default_store, default_explorer, abs_path, alloc) catch {
             out.appendSlice(alloc, "error: indexed snapshot but failed to refresh live project") catch {};
             return;
         };
     }
-    if (std.mem.eql(u8, abs_path, cache.default_path) and
+    if (std.mem.eql(u8, abs_path, session_root) and
         default_store.currentSeq() == 0 and
         getScanState() == .loading_snapshot)
     {
@@ -6052,7 +6068,7 @@ fn handleIndex(
             }
             setScanState(.ready);
             if (deferred_scan) |ds| {
-                ds.resolved_root = cache.default_path;
+                ds.resolved_root = default_explorer.root_path.?;
                 ds.triggered.store(true, .release);
                 ds.scan_done.store(true, .release);
             }
@@ -6467,7 +6483,12 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
     const data = std.Io.Dir.cwd().readFileAlloc(io, wal_path, alloc, .limited(512 * 1024)) catch return;
     defer alloc.free(data);
 
-    // Scan WAL for query→access pairs within COMBO_WINDOW_MS
+    applyHistoryBoosts(alloc, data, query, matches);
+}
+
+fn applyHistoryBoosts(alloc: std.mem.Allocator, data: []const u8, query: []const u8, matches: []explore_mod.Explorer.FuzzyMatch) void {
+    const digest_hex = hashQueryHex(query);
+    // Scan WAL for query→access pairs within COMBO_WINDOW_MS.
     var boosts = std.StringHashMap(f32).init(alloc);
     defer boosts.deinit();
 
@@ -6479,9 +6500,10 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
         if (line.len < 10) continue;
 
         if (std.mem.indexOf(u8, line, "\"ev\":\"query\"")) |_| {
-            // Check if this query matches the current one (case-insensitive substring)
-            var qbuf: [256]u8 = undefined;
-            if (extractJsonStrLocal(line, "query", &qbuf)) |logged_query| {
+            if (extractJsonStrLocal(line, "query_sha256")) |logged_digest| {
+                last_query_match = std.mem.eql(u8, logged_digest, &digest_hex);
+            } else if (extractJsonStrLocal(line, "query")) |logged_query| {
+                // Older logs saved the query and used bidirectional substring matching.
                 last_query_match = std.mem.indexOf(u8, logged_query, query) != null or
                     std.mem.indexOf(u8, query, logged_query) != null;
             } else {
@@ -6493,8 +6515,7 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
             const access_ts = extractJsonIntLocal(line, "ts") orelse continue;
             if (access_ts - last_query_ts > COMBO_WINDOW_MS) continue;
 
-            var pbuf: [256]u8 = undefined;
-            if (extractJsonStrLocal(line, "path", &pbuf)) |path| {
+            if (extractJsonStrLocal(line, "path")) |path| {
                 const gop = boosts.getOrPut(path) catch continue;
                 if (!gop.found_existing) gop.value_ptr.* = 0;
                 gop.value_ptr.* += COMBO_BOOST_PER_HIT;
@@ -6523,6 +6544,30 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
     }
 }
 
+test "audit-7: hashed and legacy WAL rows boost their own file accesses" {
+    var buffer: [512]u8 = undefined;
+    const query_row = formatQueryLogLine(&buffer, "codedb_find", "config", 23, 1000, 10).?;
+    const history = try std.mem.concat(testing.allocator, u8, &.{
+        query_row,
+        \\{"ts":11,"ev":"access","path":"a.zig"}
+        \\{"ts":12,"ev":"query","query":"config loader"}
+        \\{"ts":13,"ev":"access","path":"b.zig"}
+        \\{"ts":14,"ev":"query","query_sha256":"unrelated"}
+        \\{"ts":15,"ev":"access","path":"c.zig"}
+        ,
+    });
+    defer testing.allocator.free(history);
+    var matches = [_]explore_mod.Explorer.FuzzyMatch{
+        .{ .path = "a.zig", .score = 3 },
+        .{ .path = "b.zig", .score = 2 },
+        .{ .path = "c.zig", .score = 1 },
+    };
+    applyHistoryBoosts(testing.allocator, history, "config", &matches);
+    try testing.expectEqual(@as(f32, 3 + COMBO_BOOST_PER_HIT), matches[0].score);
+    try testing.expectEqual(@as(f32, 2 + COMBO_BOOST_PER_HIT), matches[1].score);
+    try testing.expectEqual(@as(f32, 1), matches[2].score);
+}
+
 fn extractJsonIntLocal(line: []const u8, key: []const u8) ?i64 {
     var search_buf: [64]u8 = undefined;
     const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":", .{key}) catch return null;
@@ -6534,15 +6579,13 @@ fn extractJsonIntLocal(line: []const u8, key: []const u8) ?i64 {
     return std.fmt.parseInt(i64, line[start..end], 10) catch null;
 }
 
-fn extractJsonStrLocal(line: []const u8, key: []const u8, out: *[256]u8) ?[]const u8 {
+fn extractJsonStrLocal(line: []const u8, key: []const u8) ?[]const u8 {
     var search_buf: [64]u8 = undefined;
     const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":\"", .{key}) catch return null;
     const pos = std.mem.indexOf(u8, line, needle) orelse return null;
     const start = pos + needle.len;
     const end = std.mem.indexOfScalarPos(u8, line, start, '"') orelse return null;
-    const len = @min(end - start, out.len);
-    @memcpy(out[0..len], line[start..][0..len]);
-    return out[0..len];
+    return line[start..end];
 }
 
 fn handleQuery(alloc: std.mem.Allocator, args: *const std.json.ObjectMap, out: *std.ArrayList(u8), explorer: *Explorer, store: *Store) void {
@@ -7091,24 +7134,43 @@ fn escapeJsonStr(input: []const u8, out: *[256]u8) usize {
     return elen;
 }
 
+fn restrictQueryLogMode(io: std.Io, file: std.Io.File) void {
+    if (builtin.os.tag == .windows) return;
+    file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+}
+
 fn appendToWal(io: std.Io, line: []const u8) void {
     const path = query_log_path orelse return;
     const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only }) catch blk: {
-        break :blk std.Io.Dir.cwd().createFile(io, path, .{}) catch return;
+        const created = std.Io.Dir.cwd().createFile(io, path, .{
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+        }) catch return;
+        restrictQueryLogMode(io, created);
+        break :blk created;
     };
     defer file.close(io);
+    restrictQueryLogMode(io, file);
     const end_offset = file.length(io) catch return;
     file.writePositionalAll(io, line, end_offset) catch {};
 }
 
-fn logQuery(io: std.Io, tool: []const u8, query: []const u8, result_bytes: usize, latency_ns: i128) void {
-    var escaped: [256]u8 = undefined;
-    const elen = escapeJsonStr(query, &escaped);
+pub fn hashQueryHex(query: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(query, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub fn formatQueryLogLine(buf: []u8, tool: []const u8, query: []const u8, result_bytes: usize, latency_ns: i128, ts_ms: i64) ?[]const u8 {
+    const digest_hex = hashQueryHex(query);
     const latency_us: i64 = @intCast(@divTrunc(latency_ns, 1000));
+    return std.fmt.bufPrint(buf, "{{\"ts\":{d},\"ev\":\"query\",\"tool\":\"{s}\",\"query_sha256\":\"{s}\",\"result_bytes\":{d},\"latency_us\":{d}}}\n", .{
+        ts_ms, tool, digest_hex, result_bytes, latency_us,
+    }) catch null;
+}
+
+fn logQuery(io: std.Io, tool: []const u8, query: []const u8, result_bytes: usize, latency_ns: i128) void {
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{{\"ts\":{d},\"ev\":\"query\",\"tool\":\"{s}\",\"query\":\"{s}\",\"result_bytes\":{d},\"latency_us\":{d}}}\n", .{
-        cio.milliTimestamp(), tool, escaped[0..elen], result_bytes, latency_us,
-    }) catch return;
+    const line = formatQueryLogLine(&buf, tool, query, result_bytes, latency_ns, cio.milliTimestamp()) orelse return;
     appendToWal(io, line);
 }
 
