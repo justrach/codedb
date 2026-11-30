@@ -408,7 +408,8 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
     // gated only the spawn, so a pre-existing daemon still answered queries
     // despite the variable (observed while profiling #564: a stray cli-daemon
     // served 'search' in 944µs with the variable set).
-    if (cliIsQueryCmd(cmd) and cio.posixGetenv("CODEDB_NO_CLI_DAEMON") == null) {
+    const use_cli_daemon = cliIsQueryCmd(cmd) and cio.posixGetenv("CODEDB_NO_CLI_DAEMON") == null;
+    if (use_cli_daemon) {
         var probe_dir: ?[]u8 = null;
         defer if (probe_dir) |d| allocator.free(d);
 
@@ -419,29 +420,6 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
         if (cliTryProxy(io, allocator, abs_root, probe_dir, args, use_color)) |code| {
             out.flush();
             std.process.exit(code);
-        }
-        // No daemon answered. Auto-spawn a detached cli-daemon so the NEXT call
-        // is warm; this call still falls through to the cold path below. The
-        // daemon is the SAME binary (resolved via the self-exe path) run as
-        // `codedb <abs_root> cli-daemon`, with stdio redirected to /dev/null and
-        // no waitpid (fire-and-forget). Skipped for an empty root. cli-daemon is
-        // not a query command, so the spawned process won't recurse into this path.
-        // #592: also skipped while another daemon holds the per-project spawn
-        // lock — concurrent cold calls otherwise fork a daemon EACH, every
-        // duplicate rescans the index, and the stampede leaves orphans churning
-        // CPU. Losers of this probe simply cold-serve their one call.
-        if (abs_root.len > 0) {
-            if (probe_dir == null) {
-                probe_dir = getDataDir(io, allocator, abs_root) catch null;
-            }
-            const lock_free = if (probe_dir) |d| daemonLockAvailable(d) else false;
-            if (lock_free) {
-                if (std.process.executablePathAlloc(io, allocator)) |self_exe| {
-                    defer allocator.free(self_exe);
-                    const daemon_argv = [_][]const u8{ self_exe, abs_root, "cli-daemon" };
-                    cio.spawnDetached(allocator, &daemon_argv);
-                } else |_| {}
-            }
         }
     }
 
@@ -516,6 +494,16 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
     if (cliIsQueryCmd(cmd)) {
         const code = runQuery(io, allocator, &explorer, &store, abs_root, cmd, args, cmd_args_start, &out, s);
         out.flush();
+        // On a proxy miss the foreground process already loaded or built the
+        // index. Starting its warm daemon before this point duplicates cold
+        // scans and lets a failed query leave that work running in a child.
+        if (code == 0 and use_cli_daemon and abs_root.len > 0 and daemonLockAvailable(data_dir)) {
+            if (std.process.executablePathAlloc(io, allocator)) |self_exe| {
+                defer allocator.free(self_exe);
+                const daemon_argv = [_][]const u8{ self_exe, abs_root, "cli-daemon" };
+                cio.spawnDetached(allocator, &daemon_argv);
+            } else |_| {}
+        }
         std.process.exit(code);
     } else if (std.mem.eql(u8, cmd, "bench-engine")) {
         commands.runBenchEngine(&ctx);
