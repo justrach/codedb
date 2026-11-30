@@ -717,7 +717,7 @@ pub const tools_list =
     \\{"name":"codedb_snapshot","description":"Full pre-rendered JSON of the ENTIRE local index (tree, outlines, symbols, deps) — very large. For local caching and faster MCP startup only; never uploaded. Prefer codedb_tree or codedb_outline for exploration.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":[]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_bundle","description":"Run up to 20 codedb_* calls in one round-trip. Each op is either MCP-style {\"tool\":\"codedb_search\",\"arguments\":{\"query\":\"Agent\"}} or inline {\"tool\":\"codedb_search\",\"query\":\"Agent\"} — both are accepted. Example: {\"ops\":[{\"tool\":\"codedb_search\",\"arguments\":{\"query\":\"Agent\"}},{\"tool\":\"codedb_outline\",\"arguments\":{\"path\":\"src/main.zig\"}}]}. Best for parallel outline/symbol/search; avoid bundling large codedb_read calls — responses are not size-capped. If a sub-op reports `received keys: []`, the wrapper field is misnamed: use `arguments` (MCP spec), not `args`.","inputSchema":{"type":"object","properties":{"ops":{"type":"array","description":"Sub-tool calls to dispatch (max 20). Each item must have `tool` AND `arguments` (pass `{}` if the sub-tool takes none). Inline args alongside `tool` are still accepted as a fallback.","items":{"type":"object","properties":{"tool":{"type":"string","description":"codedb_* tool name to invoke (e.g. codedb_outline, codedb_symbol, codedb_search, codedb_word, codedb_callers, codedb_read, codedb_deps, codedb_tree, codedb_hot, codedb_status, codedb_changes). Required."},"arguments":{"type":"object","description":"Per-call args matching that tool's inputSchema. Field MUST be named `arguments` (MCP `tools/call` convention) — `args` is silently ignored. Pass `{}` only if the sub-tool takes no arguments. Required."}},"required":["tool","arguments"]}},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["ops"]}},
     \\{"name":"codedb_projects","description":"List every locally indexed project on this machine: path, data-dir hash, snapshot presence. Only for multi-repo setups or debugging project= resolution — call at most once per session.","inputSchema":{"type":"object","properties":{},"required":[]},"annotations":{"readOnlyHint":true}},
-    \\{"name":"codedb_index","description":"Index a local FOLDER (not a file): rebuilds outlines, trigrams, word index, writes codedb.snapshot, and refreshes a live daemon for that project. Restricted to the session project root unless CODEDB_INDEX_ALLOW lists other absolute folders. Prefer codedb_outline/codedb_read first — a live daemon indexes a just-added file on miss. Use this to index a folder codedb has never seen, or after a mass add/delete. Query the result via the project= param on any other tool.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the FOLDER (not a file) to index, e.g. /Users/you/myproject. Defaults to the session root; other folders require CODEDB_INDEX_ALLOW."}},"required":["path"]}},
+    \\{"name":"codedb_index","description":"Index a local FOLDER (not a file): rebuilds outlines, trigrams, word index, writes codedb.snapshot, and refreshes a live daemon for that project. Restricted to the session project root unless CODEDB_INDEX_ALLOW lists other absolute folders. Prefer codedb_outline/codedb_read first — a live daemon indexes a just-added file on miss. Use this to index a folder codedb has never seen, or after a mass add/delete. Query the result via the project= param on any other tool.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to the FOLDER (not a file) to index, e.g. /Users/you/myproject. Paths outside the session root require CODEDB_INDEX_ALLOW."}},"required":["path"]}},
     \\{"name":"codedb_find","description":"Replaces find for filenames: fuzzy FILE-NAME search ONLY — typo-tolerant subsequence match against indexed file paths. NOT a content/symbol search: 'rerank' will NOT find files containing rerankSignalScore unless the filename itself contains 'rerank'. For symbol lookups use codedb_word/codedb_symbol; for content use codedb_search.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy filename query (e.g. 'authmidlware' for auth_middleware.go, 'test_auth', 'main.zig'). Matched against path basenames, not file contents."},"max_results":{"type":"integer","description":"Maximum results to return (default: 10)"},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["query"]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_query","description":"Composable pipeline — chain find, search, filter, deps, outline, read, sort, limit in ONE request, each step feeding the next. Use for multi-step workflows that would take 2+ tool calls; for a single lookup call the direct tool instead — cheaper and sharper.","inputSchema":{"type":"object","properties":{"pipeline":{"type":"array","items":{"type":"object"},"description":"Array of pipeline steps. Each step has 'op' (find/search/filter/deps/outline/read/sort/limit) and op-specific params. Steps execute in order, each filtering/transforming the file set from the previous step. deps op: {\"op\":\"deps\",\"direction\":\"imported_by|depends_on\",\"transitive\":true,\"max_depth\":3}; filter op: {\"op\":\"filter\",\"glob\":\"src/**\"} or {\"op\":\"filter\",\"ext\":\".zig\"} ('pattern' aliases 'glob'; bare patterns auto-promote to '**/<pattern>')"},"project":{"type":"string","description":"Optional absolute path to a different project"}},"required":["pipeline"]},"annotations":{"readOnlyHint":true}},
     \\{"name":"codedb_glob","description":"Replaces find for path patterns: match indexed paths against a glob: * (no /), ** (across /), ? (one char), {a,b} alternatives. Sorted lexicographically. Use when you know the path shape; codedb_find for fuzzy names.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern (e.g. 'src/**/*.zig', '**/*.{yaml,yml}', 'tests/test_*.py')"},"max_results":{"type":"integer","description":"Maximum results to return (default: 200)"},"project":{"type":"string","description":"Optional absolute path to a different project (must have codedb.snapshot)"}},"required":["pattern"]},"annotations":{"readOnlyHint":true}},
@@ -5984,7 +5984,10 @@ fn handleIndex(
         return;
     };
 
-    const session_root = cache.default_path;
+    // Deferred sessions can start in an unrelated working directory. Bind
+    // index permission and live refresh to the admitted project capability.
+    const session_root = default_explorer.root_path orelse
+        if (deferred_scan == null) cache.default_path else "";
     const allow_list = cio.posixGetenv("CODEDB_INDEX_ALLOW") orelse "";
 
     // Build through one pinned Explorer capability. The old implementation
@@ -6006,7 +6009,7 @@ fn handleIndex(
     };
     defer alloc.free(abs_path);
     if (!root_policy.indexPathAllowed(session_root, abs_path, allow_list)) {
-        out.appendSlice(alloc, "error: codedb_index is limited to the session root; set CODEDB_INDEX_ALLOW to a colon-separated list of absolute folders to index others: ") catch {};
+        out.appendSlice(alloc, "error: codedb_index is limited to the session root; set CODEDB_INDEX_ALLOW to a list of absolute folders to index others: ") catch {};
         out.appendSlice(alloc, abs_path) catch {};
         return;
     }
@@ -6049,13 +6052,13 @@ fn handleIndex(
     }
 
     cache.invalidate(abs_path);
-    if (std.mem.eql(u8, abs_path, cache.default_path) and getScanState() == .ready) {
+    if (std.mem.eql(u8, abs_path, session_root) and getScanState() == .ready) {
         watcher.refreshIndex(io, default_store, default_explorer, abs_path, alloc) catch {
             out.appendSlice(alloc, "error: indexed snapshot but failed to refresh live project") catch {};
             return;
         };
     }
-    if (std.mem.eql(u8, abs_path, cache.default_path) and
+    if (std.mem.eql(u8, abs_path, session_root) and
         default_store.currentSeq() == 0 and
         getScanState() == .loading_snapshot)
     {
@@ -6071,7 +6074,7 @@ fn handleIndex(
             }
             setScanState(.ready);
             if (deferred_scan) |ds| {
-                ds.resolved_root = cache.default_path;
+                ds.resolved_root = default_explorer.root_path.?;
                 ds.triggered.store(true, .release);
                 ds.scan_done.store(true, .release);
             }

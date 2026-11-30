@@ -3,12 +3,12 @@ const cio = @import("cio.zig");
 
 pub fn isExactOrChild(path: []const u8, prefix: []const u8) bool {
     if (!std.mem.startsWith(u8, path, prefix)) return false;
-    return path.len == prefix.len or path[prefix.len] == '/';
+    return path.len == prefix.len or std.fs.path.isSep(path[prefix.len]);
 }
 
 pub fn trimTrailingSlashes(path: []const u8) []const u8 {
     var end = path.len;
-    while (end > 1 and (path[end - 1] == '/' or path[end - 1] == '\\')) end -= 1;
+    while (end > 1 and std.fs.path.isSep(path[end - 1])) end -= 1;
     return path[0..end];
 }
 
@@ -17,10 +17,10 @@ pub fn trimTrailingSlashes(path: []const u8) []const u8 {
 pub fn indexPathAllowed(session_root: []const u8, requested: []const u8, allow_list: []const u8) bool {
     const session = trimTrailingSlashes(session_root);
     const req = trimTrailingSlashes(requested);
-    if (session.len == 0 or req.len == 0) return false;
-    if (isExactOrChild(req, session)) return true;
+    if (req.len == 0) return false;
+    if (session.len > 0 and isExactOrChild(req, session)) return true;
     if (allow_list.len == 0) return false;
-    const delim: u8 = if (std.mem.indexOfScalar(u8, allow_list, ';') != null) ';' else ':';
+    const delim: u8 = if (std.mem.indexOfScalar(u8, allow_list, ';') != null) ';' else std.fs.path.delimiter;
     var it = std.mem.splitScalar(u8, allow_list, delim);
     while (it.next()) |raw| {
         const entry = trimTrailingSlashes(std.mem.trim(u8, raw, " \t"));

@@ -676,6 +676,20 @@ def run_scenario_5_issue690_live_index_refresh(binary: str, project: str) -> lis
         finally:
             p.close()
 
+        p = MCPProcess(binary, [], cwd="/")
+        try:
+            r = t("codedb_index uses the project negotiated through roots/list")
+            if do_initialize(p, with_roots=True) and reply_roots(p, str(root)) and wait_for_scan(p):
+                index_text = tool_text(p.call_tool("codedb_index", {"path": str(root)}))
+                if "indexed:" in index_text and "error:" not in index_text:
+                    r.ok()
+                else:
+                    r.fail(f"negotiated root index failed: {index_text[:220]!r}")
+            else:
+                r.fail("negotiated root was not ready")
+        finally:
+            p.close()
+
     return results
 
 
