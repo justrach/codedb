@@ -602,7 +602,7 @@ test "audit-9: codedb_index stays inside the session root unless allow-listed" {
     try testing.expect(root_policy.indexPathAllowed("/home/me/proj", "/home/me/proj/src", ""));
     try testing.expect(!root_policy.indexPathAllowed("/home/me/proj", "/home/me/other", ""));
     try testing.expect(!root_policy.indexPathAllowed("/home/me/proj", "/etc", ""));
-    try testing.expect(root_policy.indexPathAllowed("/home/me/proj", "/home/me/other", "/home/me/other:/opt/extra"));
+    try testing.expect(root_policy.indexPathAllowed("/home/me/proj", "/home/me/other", "/home/me/other" ++ .{std.fs.path.delimiter} ++ "/opt/extra"));
     try testing.expect(!root_policy.indexPathAllowed("/home/me/proj", "/opt/secret", "/home/me/other"));
     try testing.expect(root_policy.indexPathAllowed("/home/me/proj/", "/home/me/proj", ""));
 }
