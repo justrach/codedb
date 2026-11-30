@@ -556,6 +556,19 @@ test "issue-685: document graph tracks incremental targets updates removals and 
     try testing.expectEqual(@as(usize, 0), explorer.document_graph.getForwardDeps("docs/a.md").?.len);
 }
 
+test "issue-790: markdown_graph: shorter inner fence does not close a longer code fence" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("docs/b.md", "b\n");
+    try explorer.indexFile("docs/c.md", "c\n");
+    try explorer.indexFile("docs/a.md", "````md\n```\n[B](b.md)\n```\n````\n[C](c.md)\n");
+
+    const links = explorer.document_graph.getForwardDeps("docs/a.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), links.len);
+    try testing.expectEqualStrings("docs/c.md", links[0]);
+}
+
 test "issue-685: dense document traversal is capped at 64 results" {
     var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer.deinit();
