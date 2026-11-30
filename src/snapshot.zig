@@ -37,6 +37,7 @@ const Store = @import("store.zig").Store;
 const git_mod = @import("git.zig");
 const project_file = @import("project_file.zig");
 const project_path = @import("project_path.zig");
+const watcher = @import("watcher.zig");
 
 const MAGIC = [4]u8{ 'C', 'D', 'B', 0x01 };
 // v4 snapshots guarantee that every content record was read from a validated
@@ -781,8 +782,11 @@ pub fn loadSnapshotValidatedFromFile(
         canonical_root = canonical_root_buf[0..len];
     }
 
-    if (sections.get(@intFromEnum(SectionId.outline_state)) != null) {
-        return loadSnapshotFast(io, file, expected_file_count, disk_root, canonical_root, explorer, store, allocator) catch false;
+    const has_outline_state = sections.contains(@intFromEnum(SectionId.outline_state));
+    // Disk-backed restores validate the complete path set before inserting any
+    // records, including when only CONTENT is available.
+    if (has_outline_state or disk_root != null) {
+        return loadSnapshotFast(io, file, has_outline_state, expected_file_count, disk_root, canonical_root, explorer, store, allocator) catch false;
     }
 
     // Load CONTENT section — this is the core data
@@ -794,7 +798,6 @@ pub fn loadSnapshotValidatedFromFile(
     if (content_entry.offset > file_size or content_entry.length > file_size - content_entry.offset) return false;
 
     var read_pos: u64 = content_entry.offset;
-    const snap_mtime: i128 = @intCast(file_stat.mtime.nanoseconds);
     var bytes_read: u64 = 0;
     var file_count: u32 = 0;
     while (bytes_read < content_entry.length) {
@@ -832,24 +835,9 @@ pub fn loadSnapshotValidatedFromFile(
         read_pos += content_len;
         bytes_read += content_len;
 
-        // Re-index from disk if file was modified after the snapshot
-        var disk_content: ?[]u8 = null;
-        if (disk_root) |root| blk: {
-            const ds = project_file.statNoFollow(io, root, path_buf) catch return false;
-            if (snap_mtime <= 0) break :blk;
-            const ds_mtime: i128 = @intCast(ds.mtime.nanoseconds);
-            if (ds_mtime <= snap_mtime) break :blk;
-            disk_content = project_file.readAllocNoFollow(io, root, path_buf, allocator, .limited(16 * 1024 * 1024)) catch return false;
-        }
-        defer if (disk_content) |dc| allocator.free(dc);
-        const effective = if (disk_content) |dc| dc else content;
-
-        // Index into explorer (this dupes path and content internally)
-        explorer.indexFile(path_buf, effective) catch continue;
-
-        // Record in store for sequence tracking
-        const hash = std.hash.Wyhash.hash(0, effective);
-        _ = store.recordSnapshot(path_buf, effective.len, hash) catch {};
+        explorer.indexFile(path_buf, content) catch continue;
+        const hash = std.hash.Wyhash.hash(0, content);
+        _ = store.recordSnapshot(path_buf, content.len, hash) catch {};
 
         file_count += 1;
     }
@@ -1179,9 +1167,37 @@ fn freshnessScan(io: std.Io, root_dir: std.Io.Dir, snap_mtime: i128, recs: []con
     }
 }
 
+/// Memoize the successfully checked visible directories, using path slices from
+/// the mapped CONTENT records. A single tagged ancestor invalidates the snapshot
+/// so that the normal filtered scan rebuilds every derived index consistently.
+fn snapshotDirectoriesAllowed(io: std.Io, root: std.Io.Dir, canonical_root: []const u8, records: []const LoadRecord, allocator: std.mem.Allocator) !bool {
+    if (project_file.isTaggedCacheDir(io, root)) return false;
+    var checked = std.StringHashMap(void).init(allocator);
+    defer checked.deinit();
+    for (records) |record| {
+        var path = record.path;
+        while (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+            path = path[0..slash];
+            const entry = try checked.getOrPut(path);
+            if (entry.found_existing) break;
+            var dir = root.openDir(io, path, .{}) catch return false;
+            defer dir.close(io);
+            var real: [std.fs.max_path_bytes]u8 = undefined;
+            const real_len = dir.realPath(io, &real) catch return false;
+            var normalized: [std.fs.max_path_bytes]u8 = undefined;
+            const relative = watcher.canonicalTargetRelative(canonical_root, real[0..real_len], &normalized) orelse return false;
+            if (!project_path.isReadable(relative) or project_file.isTaggedCacheDir(io, dir)) return false;
+            // An alias may skip over an ancestor of its canonical target.
+            if (!std.mem.eql(u8, relative, path) and project_file.hasTaggedCacheAncestor(io, root, relative)) return false;
+        }
+    }
+    return true;
+}
+
 fn loadSnapshotFast(
     io: std.Io,
     snapshot_file: std.Io.File,
+    has_outline_state: bool,
     expected_file_count: ?u32,
     disk_root: ?std.Io.Dir,
     canonical_root: ?[]const u8,
@@ -1200,35 +1216,6 @@ fn loadSnapshotFast(
     const t_load0: i128 = if (prof) cio.nanoTimestamp() else 0;
     var fresh_ns: i128 = 0;
 
-    var section_backing: ?[]const u8 = null;
-    // backing_allocator = explorer.allocator: the section buffer is retained by
-    // the Explorer (outline_section_bufs) and freed via explorer.allocator, so it
-    // must be allocated from the same allocator (matters when the per-load
-    // allocator differs from the Explorer's, e.g. arena-backed Explorers).
-    var outline_states = loadOutlineStateMap(io, snapshot_file, allocator, explorer.allocator, expected_file_count, &section_backing) catch std.StringHashMap(FileOutline).init(allocator);
-    defer deinitOutlineStateMap(&outline_states, allocator);
-
-    // Restored outlines borrow their import/symbol strings as slices into this
-    // buffer; hand it to the Explorer so it outlives them. If the Explorer can't
-    // retain it the borrows would dangle, so free it and abort to a full re-index.
-    if (section_backing) |b| {
-        explorer.adoptOutlineSection(b) catch {
-            explorer.allocator.free(b);
-            return false;
-        };
-    }
-
-    // Pre-size the explorer maps the restore loop fills. Without this they grow
-    // 0 -> ~N with ~log2(N) rehashes apiece, each re-inserting every prior entry
-    // (an O(N log N) churn over the whole load). The file count is known up front.
-    if (expected_file_count) |fc| {
-        explorer.outlines.ensureTotalCapacity(fc) catch {};
-        explorer.dep_graph.forward.ensureTotalCapacity(fc) catch {};
-        explorer.dep_graph.reverse.ensureTotalCapacity(fc) catch {};
-    }
-
-    const rss_outline: u64 = if (prof) loadMaxRssBytes() else 0;
-    const t_outline: i128 = if (prof) cio.nanoTimestamp() else 0;
     var sections = (try readSectionsFromFile(io, snapshot_file, allocator)) orelse return false;
     defer sections.deinit();
 
@@ -1261,16 +1248,13 @@ fn loadSnapshotFast(
     // deinit) and the ContentCache borrows zero-copy slices into it — no per-file
     // content dupe. The heap fallback is transient (freed below), so in that case
     // the content is duped into the cache as usual.
-    var content_borrowed = false;
+    var pending_map: ?[]align(std.heap.page_size_min) const u8 = null;
+    defer if (pending_map) |m| cio.munmap(m);
     const section: []const u8 = section_blk: {
         const fsize: usize = std.math.cast(usize, file_stat.size) orelse return false;
         if (cio.mmapReadonly(content_file.handle, fsize)) |m| {
-            if (explorer.adoptContentSection(m)) {
-                content_borrowed = true;
-                break :section_blk m[sec_base..][0..sec_len];
-            } else |_| {
-                cio.munmap(m);
-            }
+            pending_map = m;
+            break :section_blk m[sec_base..][0..sec_len];
         } else |_| {}
         const h = allocator.alloc(u8, sec_len) catch return false;
         if ((content_file.readPositionalAll(io, h, content_entry.offset) catch 0) != sec_len) {
@@ -1323,7 +1307,41 @@ fn loadSnapshotFast(
         }
     }
 
+    if (disk_root) |root| {
+        if (!try snapshotDirectoriesAllowed(io, root, canonical_root orelse return false, records.items, allocator)) return false;
+    }
     const rss_recs: u64 = if (prof) loadMaxRssBytes() else 0;
+    const t_before_outline: i128 = if (prof) cio.nanoTimestamp() else 0;
+    var section_backing: ?[]const u8 = null;
+    // backing_allocator = explorer.allocator: the section buffer is retained by
+    // the Explorer (outline_section_bufs) and freed via explorer.allocator, so it
+    // must be allocated from the same allocator (matters when the per-load
+    // allocator differs from the Explorer's, e.g. arena-backed Explorers).
+    var outline_states = loadOutlineStateMap(io, snapshot_file, allocator, explorer.allocator, expected_file_count, &section_backing) catch std.StringHashMap(FileOutline).init(allocator);
+    defer deinitOutlineStateMap(&outline_states, allocator);
+
+    // Restored outlines borrow their import/symbol strings as slices into this
+    // buffer; hand it to the Explorer so it outlives them. If the Explorer can't
+    // retain it the borrows would dangle, so free it and abort to a full re-index.
+    if (section_backing) |b| {
+        explorer.adoptOutlineSection(b) catch {
+            explorer.allocator.free(b);
+            return false;
+        };
+    }
+
+    // Pre-size the explorer maps the restore loop fills. Without this they grow
+    // 0 -> ~N with ~log2(N) rehashes apiece, each re-inserting every prior entry
+    // (an O(N log N) churn over the whole load). The file count is known up front.
+    if (expected_file_count) |fc| {
+        explorer.outlines.ensureTotalCapacity(fc) catch {};
+        explorer.dep_graph.forward.ensureTotalCapacity(fc) catch {};
+        explorer.dep_graph.reverse.ensureTotalCapacity(fc) catch {};
+    }
+
+    const rss_outline: u64 = if (prof) loadMaxRssBytes() else 0;
+    const t_outline: i128 = if (prof) cio.nanoTimestamp() else 0;
+
     // ── Pass B: freshness check (parallelized for large trees). ──
     // statFile every record to detect edits made since the snapshot. These are
     // independent, allocation-free per-file syscalls — the dominant load cost once
@@ -1382,6 +1400,11 @@ fn loadSnapshotFast(
     if (prof) fresh_ns += cio.nanoTimestamp() - t_fresh0;
     for (fresh_results) |fr| if (!fr.valid) return false;
     const rss_fresh: u64 = if (prof) loadMaxRssBytes() else 0;
+    const content_borrowed = if (pending_map) |m| blk: {
+        explorer.adoptContentSection(m) catch break :blk false;
+        pending_map = null;
+        break :blk true;
+    } else false;
     // ── Pass C: insert restored / changed / outline-only files (sequential). ──
     // #564: defer the global symbol index — Pass C's per-file rebuilds become
     // no-ops and ensureSymbolIndex builds it from outlines on first
@@ -1427,7 +1450,11 @@ fn loadSnapshotFast(
             if (prof) store_ns += cio.nanoTimestamp() - t_st;
         } else {
             word_index_can_load_from_disk = false;
-            explorer.indexFileOutlineOnly(path, content) catch continue;
+            if (has_outline_state) {
+                explorer.indexFileOutlineOnly(path, content) catch continue;
+            } else {
+                explorer.indexFile(path, content) catch continue;
+            }
             const hash = record.stored_hash orelse std.hash.Wyhash.hash(0, content);
             _ = store.recordSnapshot(path, content.len, hash) catch {};
         }
@@ -1483,8 +1510,8 @@ fn loadSnapshotFast(
                 return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
             }
         }.f;
-        const outline_ns = t_outline - t_load0;
-        const loop_ns = now - t_outline;
+        const outline_ns = t_outline - t_before_outline;
+        const loop_ns = now - t_load0 - outline_ns;
         std.debug.print(
             "[load-profile] {d} files  total={d:.1}ms  outline={d:.1}ms  loop={d:.1}ms (freshness={d:.1}ms, rest={d:.1}ms)\n",
             .{ file_count, ms(now - t_load0), ms(outline_ns), ms(loop_ns), ms(fresh_ns), ms(loop_ns - fresh_ns) },
@@ -1501,7 +1528,7 @@ fn loadSnapshotFast(
         const rss_end = loadMaxRssBytes();
         std.debug.print(
             "[load-profile]   maxrss: start={d:.1}MB +outline={d:.1}MB +records={d:.1}MB +freshness={d:.1}MB +insert={d:.1}MB +tail={d:.1}MB end={d:.1}MB\n",
-            .{ mb(rss0), mb(rss_outline -| rss0), mb(rss_recs -| rss_outline), mb(rss_fresh -| rss_recs), mb(rss_insert -| rss_fresh), mb(rss_end -| rss_insert), mb(rss_end) },
+            .{ mb(rss0), mb(rss_outline -| rss_recs), mb(rss_recs -| rss0), mb(rss_fresh -| rss_outline), mb(rss_insert -| rss_fresh), mb(rss_end -| rss_insert), mb(rss_end) },
         );
     }
 

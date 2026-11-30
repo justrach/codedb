@@ -179,13 +179,7 @@ pub fn loadTrigramFromDiskIfPresent(io: std.Io, explorer: *Explorer, data_dir: [
     // load — adoptTrigramBase keeps those files as a masking overlay.
     if (disk_backed or (heap_files > 0 and heap_files >= total_files)) return;
 
-    if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
-        explorer.adoptTrigramBase(loaded);
-    } else if (heap_files == 0) {
-        if (TrigramIndex.readFromDisk(io, data_dir, allocator)) |loaded| {
-            explorer.adoptTrigramIndex(.{ .heap = loaded });
-        }
-    }
+    _ = explorer.reuseTrigramFromDisk(io, data_dir, allocator);
 }
 
 pub fn loadWordIndexFromDiskIfPresent(
@@ -606,18 +600,9 @@ pub fn coldLoadOrScan(
         if (heads_match) {
             // Verify file count then load trigram from disk via mmap
             const current_count = @as(u32, @intCast(explorer.outlines.count()));
-            if (disk_hdr != null and current_count == disk_hdr.?.file_count) {
-                if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
-                    explorer.adoptTrigramIndex(.{ .mmap = loaded });
-                } else if (TrigramIndex.readFromDisk(io, data_dir, allocator)) |loaded| {
-                    explorer.adoptTrigramIndex(.{ .heap = loaded });
-                } else {
-                    explorer.rebuildTrigrams() catch {};
-                    explorer.trigram_index.writeToDisk(io, data_dir, git_head) catch |err| {
-                        std.log.warn("could not persist trigram index: {}", .{err});
-                    };
-                }
-            } else {
+            if (disk_hdr == null or current_count != disk_hdr.?.file_count or
+                !explorer.reuseTrigramFromDisk(io, data_dir, allocator))
+            {
                 explorer.rebuildTrigrams() catch {};
                 explorer.trigram_index.writeToDisk(io, data_dir, git_head) catch |err| {
                     std.log.warn("could not persist trigram index: {}", .{err});
