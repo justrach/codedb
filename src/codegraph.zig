@@ -135,7 +135,8 @@ fn isRustLifetimeQuote(body: []const u8, i: usize) bool {
 }
 
 fn followsRustLifetimeQuote(body: []const u8, name: []const u8) bool {
-    const start = @intFromPtr(name.ptr) - @intFromPtr(body.ptr);
+    var start = @intFromPtr(name.ptr) - @intFromPtr(body.ptr);
+    while (start > 0 and (body[start - 1] >= 0x80 or std.ascii.isAlphanumeric(body[start - 1]) or body[start - 1] == '_')) start -= 1;
     if (start > 0 and body[start - 1] == '\'') return true;
     return start >= 3 and std.mem.eql(u8, body[start - 3 .. start], "'r#");
 }

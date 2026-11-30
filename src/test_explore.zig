@@ -138,6 +138,8 @@ test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
     const unit_bodies = [_][]const u8{
         "fn scan(&self, marker: &'ctx ()) { token(); }",
         "fn scan(&self, marker: &'r#ctx ()) { token(); }",
+        "fn scan(&self, marker: &'λctx ()) { token(); }",
+        "fn scan(&self, marker: &'r#λctx ()) { token(); }",
     };
     for (unit_bodies) |unit_body| {
         const unit = try codegraph.extractCalleesForPath(testing.allocator, unit_body, "src/lib.rs");
