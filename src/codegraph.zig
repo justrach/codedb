@@ -120,7 +120,25 @@ fn calleeBeforeOpenParen(body: []const u8, open_paren: usize) ?ParsedCallee {
 /// edge builder can use import facts instead of fanning out by bare name.
 /// Items borrow from `body`; the caller frees only the returned array.
 pub fn extractCallees(allocator: std.mem.Allocator, body: []const u8) ![]Callee {
-    return extractCalleesImpl(allocator, body, false);
+    return extractCalleesImpl(allocator, body, false, false);
+}
+
+pub fn extractCalleesForPath(allocator: std.mem.Allocator, body: []const u8, path: []const u8) ![]Callee {
+    return extractCalleesImpl(allocator, body, false, std.mem.endsWith(u8, path, ".rs"));
+}
+
+fn isRustLifetimeQuote(body: []const u8, i: usize) bool {
+    if (i + 1 >= body.len) return true;
+    if (body[i + 1] == '\\') return false;
+    const close = i + 1 + (std.unicode.utf8ByteSequenceLength(body[i + 1]) catch 1);
+    return close >= body.len or body[close] != '\'';
+}
+
+fn followsRustLifetimeQuote(body: []const u8, name: []const u8) bool {
+    var start = @intFromPtr(name.ptr) - @intFromPtr(body.ptr);
+    while (start > 0 and (body[start - 1] >= 0x80 or std.ascii.isAlphanumeric(body[start - 1]) or body[start - 1] == '_')) start -= 1;
+    if (start > 0 and body[start - 1] == '\'') return true;
+    return start >= 3 and std.mem.eql(u8, body[start - 3 .. start], "'r#");
 }
 
 fn qualifierRootIsImported(qualifier: []const u8, imports: []const ImportBinding) bool {
@@ -214,7 +232,7 @@ pub fn extractResolvableCallees(
     return out.toOwnedSlice(allocator);
 }
 
-fn extractCalleesImpl(allocator: std.mem.Allocator, body: []const u8, zig_multiline_strings: bool) ![]Callee {
+fn extractCalleesImpl(allocator: std.mem.Allocator, body: []const u8, zig_multiline_strings: bool, rust: bool) ![]Callee {
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
     var out: std.ArrayList(Callee) = .empty;
@@ -241,6 +259,7 @@ fn extractCalleesImpl(allocator: std.mem.Allocator, body: []const u8, zig_multil
             i += 1; // land on '/' of '*/'; the loop's i += 1 then moves past it
             continue;
         }
+        if (c == '\'' and rust and isRustLifetimeQuote(body, i)) continue;
         if (c == '"' or c == '\'') {
             i += 1;
             while (i < body.len and body[i] != c) {
@@ -251,13 +270,14 @@ fn extractCalleesImpl(allocator: std.mem.Allocator, body: []const u8, zig_multil
         }
         if (c != '(') continue;
         const parsed = calleeBeforeOpenParen(body, i) orelse continue;
+        if (rust and followsRustLifetimeQuote(body, parsed.callee.name)) continue;
         const g = try seen.getOrPut(parsed.key);
         if (!g.found_existing) try out.append(allocator, parsed.callee);
     }
     return out.toOwnedSlice(allocator);
 }
 
-fn extractCalleeNames(allocator: std.mem.Allocator, body: []const u8) ![]Callee {
+fn extractCalleeNames(allocator: std.mem.Allocator, body: []const u8, rust: bool) ![]Callee {
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
     var out: std.ArrayList(Callee) = .empty;
@@ -277,6 +297,7 @@ fn extractCalleeNames(allocator: std.mem.Allocator, body: []const u8) ![]Callee 
             i += 1;
             continue;
         }
+        if (c == '\'' and rust and isRustLifetimeQuote(body, i)) continue;
         if (c == '"' or c == '\'') {
             i += 1;
             while (i < body.len and body[i] != c) {
@@ -293,6 +314,7 @@ fn extractCalleeNames(allocator: std.mem.Allocator, body: []const u8) ![]Callee 
         if (start == end) continue;
         const name = body[start..end];
         if (!isIdentStart(name[0]) or isCallKeyword(name)) continue;
+        if (rust and followsRustLifetimeQuote(body, name)) continue;
         const g = try seen.getOrPut(name);
         if (!g.found_existing) try out.append(allocator, .{ .name = name });
     }
@@ -312,7 +334,7 @@ pub fn buildEdgesApproximate(
     var edges: std.ArrayList(Edge) = .empty;
     errdefer edges.deinit(allocator);
     for (funcs) |f| {
-        const callees = try extractCalleeNames(allocator, f.body);
+        const callees = try extractCalleeNames(allocator, f.body, std.mem.endsWith(u8, f.path, ".rs"));
         defer allocator.free(callees);
         for (callees) |callee| {
             const candidates = resolve.get(callee.name) orelse continue;
@@ -673,6 +695,7 @@ fn appendResolvedBodyEdges(
 ) !void {
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
+    const rust = std.mem.endsWith(u8, f.path, ".rs");
     var i: usize = 0;
     while (i < f.body.len) : (i += 1) {
         const c = f.body[i];
@@ -692,6 +715,7 @@ fn appendResolvedBodyEdges(
             i += 1;
             continue;
         }
+        if (c == '\'' and rust and isRustLifetimeQuote(f.body, i)) continue;
         if (c == '"' or c == '\'') {
             i += 1;
             while (i < f.body.len and f.body[i] != c) {
@@ -709,6 +733,7 @@ fn appendResolvedBodyEdges(
         if (start == end) continue;
         const name = f.body[start..end];
         if (!isIdentStart(name[0]) or isCallKeyword(name)) continue;
+        if (rust and followsRustLifetimeQuote(f.body, name)) continue;
         const candidates = resolve.get(name) orelse continue;
         const parsed = if (start > 0 and f.body[start - 1] == '.')
             calleeBeforeOpenParen(f.body, i) orelse continue
