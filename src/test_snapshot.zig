@@ -83,6 +83,27 @@ test "snapshot_json: snapshot builds and is valid JSON" {
     try testing.expect(symbol_index.contains("version"));
 }
 
+test "issue-782: snapshot_json: control chars other than \\n\\r\\t must be escaped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    try explorer.indexFile("src/color.py", "def red(s): return '\x1b[31m' + s\n");
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+
+    const snap = try snapshot_json.buildSnapshot(&explorer, &store, testing.allocator);
+    defer testing.allocator.free(snap);
+
+    for (snap) |c| try testing.expect(c >= 0x20);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, snap, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("symbol_index").?.object.contains("red"));
+}
+
 test "issue-44: snapshot stale after working tree changes cause stale query results" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
