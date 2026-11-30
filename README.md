@@ -378,6 +378,8 @@ codedb v0.2.57 uses worker-local parallel scan with deterministic merge — each
 
 Indexes are built on startup and the watcher keeps them updated. The historical single-file indexing time above excludes event coalescing, polling delay, and queueing. Indexed queries reuse the index; live listing and fallback reads may access the filesystem. For repos >1000 files, file contents are released after indexing to save ~300-500MB.
 
+The indexer and watcher skip directories containing a valid `CACHEDIR.TAG`. This also covers Cargo registry and Git caches when a project sets a custom `CARGO_HOME`. A file named `CACHEDIR.TAG` must begin with the standard 43-byte signature for the directory to be skipped.
+
 ### Historical background measurements (`openclaw`, 6,315 files, Apple M4 Pro)
 
 | Metric | v0.2.56 | v0.2.57 | Delta |
