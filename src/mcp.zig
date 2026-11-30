@@ -6489,7 +6489,12 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
     const data = std.Io.Dir.cwd().readFileAlloc(io, wal_path, alloc, .limited(512 * 1024)) catch return;
     defer alloc.free(data);
 
-    // Scan WAL for query→access pairs within COMBO_WINDOW_MS
+    applyHistoryBoosts(alloc, data, query, matches);
+}
+
+fn applyHistoryBoosts(alloc: std.mem.Allocator, data: []const u8, query: []const u8, matches: []explore_mod.Explorer.FuzzyMatch) void {
+    const digest_hex = hashQueryHex(query);
+    // Scan WAL for query→access pairs within COMBO_WINDOW_MS.
     var boosts = std.StringHashMap(f32).init(alloc);
     defer boosts.deinit();
 
@@ -6501,9 +6506,10 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
         if (line.len < 10) continue;
 
         if (std.mem.indexOf(u8, line, "\"ev\":\"query\"")) |_| {
-            // Check if this query matches the current one (case-insensitive substring)
-            var qbuf: [256]u8 = undefined;
-            if (extractJsonStrLocal(line, "query", &qbuf)) |logged_query| {
+            if (extractJsonStrLocal(line, "query_sha256")) |logged_digest| {
+                last_query_match = std.mem.eql(u8, logged_digest, &digest_hex);
+            } else if (extractJsonStrLocal(line, "query")) |logged_query| {
+                // Older logs saved the query and used bidirectional substring matching.
                 last_query_match = std.mem.indexOf(u8, logged_query, query) != null or
                     std.mem.indexOf(u8, query, logged_query) != null;
             } else {
@@ -6515,8 +6521,7 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
             const access_ts = extractJsonIntLocal(line, "ts") orelse continue;
             if (access_ts - last_query_ts > COMBO_WINDOW_MS) continue;
 
-            var pbuf: [256]u8 = undefined;
-            if (extractJsonStrLocal(line, "path", &pbuf)) |path| {
+            if (extractJsonStrLocal(line, "path")) |path| {
                 const gop = boosts.getOrPut(path) catch continue;
                 if (!gop.found_existing) gop.value_ptr.* = 0;
                 gop.value_ptr.* += COMBO_BOOST_PER_HIT;
@@ -6545,6 +6550,30 @@ fn applyComboBoosts(io: std.Io, alloc: std.mem.Allocator, query: []const u8, mat
     }
 }
 
+test "audit-7: hashed and legacy WAL rows boost their own file accesses" {
+    var buffer: [512]u8 = undefined;
+    const query_row = formatQueryLogLine(&buffer, "codedb_find", "config", 23, 1000, 10).?;
+    const history = try std.mem.concat(testing.allocator, u8, &.{
+        query_row,
+        \\{"ts":11,"ev":"access","path":"a.zig"}
+        \\{"ts":12,"ev":"query","query":"config loader"}
+        \\{"ts":13,"ev":"access","path":"b.zig"}
+        \\{"ts":14,"ev":"query","query_sha256":"unrelated"}
+        \\{"ts":15,"ev":"access","path":"c.zig"}
+        ,
+    });
+    defer testing.allocator.free(history);
+    var matches = [_]explore_mod.Explorer.FuzzyMatch{
+        .{ .path = "a.zig", .score = 3 },
+        .{ .path = "b.zig", .score = 2 },
+        .{ .path = "c.zig", .score = 1 },
+    };
+    applyHistoryBoosts(testing.allocator, history, "config", &matches);
+    try testing.expectEqual(@as(f32, 3 + COMBO_BOOST_PER_HIT), matches[0].score);
+    try testing.expectEqual(@as(f32, 2 + COMBO_BOOST_PER_HIT), matches[1].score);
+    try testing.expectEqual(@as(f32, 1), matches[2].score);
+}
+
 fn extractJsonIntLocal(line: []const u8, key: []const u8) ?i64 {
     var search_buf: [64]u8 = undefined;
     const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":", .{key}) catch return null;
@@ -6556,15 +6585,13 @@ fn extractJsonIntLocal(line: []const u8, key: []const u8) ?i64 {
     return std.fmt.parseInt(i64, line[start..end], 10) catch null;
 }
 
-fn extractJsonStrLocal(line: []const u8, key: []const u8, out: *[256]u8) ?[]const u8 {
+fn extractJsonStrLocal(line: []const u8, key: []const u8) ?[]const u8 {
     var search_buf: [64]u8 = undefined;
     const needle = std.fmt.bufPrint(&search_buf, "\"{s}\":\"", .{key}) catch return null;
     const pos = std.mem.indexOf(u8, line, needle) orelse return null;
     const start = pos + needle.len;
     const end = std.mem.indexOfScalarPos(u8, line, start, '"') orelse return null;
-    const len = @min(end - start, out.len);
-    @memcpy(out[0..len], line[start..][0..len]);
-    return out[0..len];
+    return line[start..end];
 }
 
 fn handleQuery(alloc: std.mem.Allocator, args: *const std.json.ObjectMap, out: *std.ArrayList(u8), explorer: *Explorer, store: *Store) void {

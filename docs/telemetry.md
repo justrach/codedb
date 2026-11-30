@@ -29,3 +29,7 @@ python3 scripts/sync-telemetry.py --dry-run
 ```
 
 The sync path stores aggregate usage and performance data only. It does not capture file contents, file paths, or search queries.
+
+## Local query history
+
+Each project keeps a separate local `queries.log` that associates a query digest with subsequent file opens. New entries use SHA-256 and can boost a file on an exact repeat of the query. Older logs can contain query text and still support substring matching and cross-restart search-cache warmup. Digest-only entries cannot be replayed at startup.
