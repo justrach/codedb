@@ -4433,7 +4433,7 @@ pub const Explorer = struct {
         };
         if (raw_body.len == 0) return &.{};
         const body = allocator.dupe(u8, raw_body) catch return &.{};
-        const callees = codegraph.extractCallees(allocator, body) catch return &.{};
+        const callees = codegraph.extractCalleesForPath(allocator, body, path) catch return &.{};
 
         var refs: std.ArrayList(CalleeRef) = .empty;
         // Resolve each callee straight off the symbol index: we only need to know

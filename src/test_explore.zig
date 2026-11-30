@@ -107,7 +107,7 @@ test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
         \\    finish(t)
         \\}
     ;
-    const callees = try codegraph.extractCallees(testing.allocator, body);
+    const callees = try codegraph.extractCalleesForPath(testing.allocator, body, "src/lib.rs");
     defer testing.allocator.free(callees);
     var found_lex = false;
     var found_finish = false;
@@ -134,6 +134,11 @@ test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
     var approx = try codegraph.buildEdgesApproximate(testing.allocator, &funcs, &resolve, &groups, false);
     defer approx.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), approx.items.len);
+
+    const py = try codegraph.extractCalleesForPath(testing.allocator, "x = 'foo(bar)'\nreal()\n", "app.py");
+    defer testing.allocator.free(py);
+    try testing.expectEqual(@as(usize, 1), py.len);
+    try testing.expectEqualStrings("real", py[0].name);
 }
 
 test "issue-725: scoped edges prefer the longest exact import qualifier" {
