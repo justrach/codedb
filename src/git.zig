@@ -204,7 +204,7 @@ pub fn buildCoChange(
     const nstr = std.fmt.bufPrint(&nbuf, "{d}", .{max_commits}) catch return null;
     const result = cio.runCapture(.{
         .allocator = allocator,
-        .argv = &.{ "git", "-c", "core.fsmonitor=false", "-c", disabled_hooks_config, "log", "--name-only", "--no-merges", "--pretty=format:%H", "-n", nstr },
+        .argv = &.{ "git", "-c", "core.fsmonitor=false", "-c", disabled_hooks_config, "log", "--relative", "--name-only", "--no-merges", "--pretty=format:%H", "-n", nstr },
         .cwd = root,
         .max_output_bytes = 8 * 1024 * 1024,
     }) catch return null;
