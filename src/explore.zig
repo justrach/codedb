@@ -2850,6 +2850,10 @@ pub const Explorer = struct {
     pub fn adoptTrigramBase(self: *Explorer, base: idx.MmapTrigramIndex) void {
         self.mu.lock();
         defer self.mu.unlock();
+        self.adoptTrigramBaseLocked(base);
+    }
+
+    fn adoptTrigramBaseLocked(self: *Explorer, base: idx.MmapTrigramIndex) void {
         self.bumpSearchGen();
         switch (self.trigram_index) {
             .heap => |heap_copy| {
@@ -2874,6 +2878,61 @@ pub const Explorer = struct {
             },
         }
         self.pruneSkipTrigramLocked();
+    }
+
+    /// A snapshot and its sidecars are written separately. An interrupted scan
+    /// can leave a newer sidecar with paths outside the restored project.
+    /// Never prune the snapshot's fallback scan set using such a sidecar.
+    pub fn reuseTrigramFromDisk(self: *Explorer, io: std.Io, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+        var loaded: AnyTrigramIndex = if (idx.MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |base|
+            .{ .mmap = base }
+        else blk: {
+            self.mu.lockShared();
+            const have_trigrams = self.trigram_index.fileCount() != 0;
+            self.mu.unlockShared();
+            if (have_trigrams) return false;
+            const heap = idx.TrigramIndex.readFromDisk(io, data_dir, allocator) orelse return false;
+            break :blk .{ .heap = heap };
+        };
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.trigram_index != .heap) {
+            loaded.deinit();
+            return true;
+        }
+        const paths = switch (loaded) {
+            .mmap => |base| base.file_table,
+            .heap => |heap| heap.id_to_path.items,
+            .mmap_overlay => unreachable,
+        };
+        if (!self.containsOutlinePaths(paths)) {
+            loaded.deinit();
+            return false;
+        }
+        switch (loaded) {
+            .mmap => |base| self.adoptTrigramBaseLocked(base),
+            .heap => {
+                // Only the mmap loader can overlay changed files on the base.
+                if (self.trigram_index.fileCount() != 0) {
+                    loaded.deinit();
+                    return false;
+                }
+                self.bumpSearchGen();
+                self.trigram_index.deinit();
+                self.trigram_index = loaded;
+                self.pruneSkipTrigramLocked();
+            },
+            .mmap_overlay => unreachable,
+        }
+        return true;
+    }
+
+    fn containsOutlinePaths(self: *const Explorer, paths: []const []const u8) bool {
+        for (paths) |path| {
+            if (!self.outlines.contains(path)) return false;
+        }
+        return true;
     }
 
     /// Rebuild trigram index from the stored file contents.
@@ -3140,6 +3199,14 @@ pub const Explorer = struct {
     pub fn replaceWordIndex(self: *Explorer, word_index: WordIndex) void {
         self.mu.lock();
         defer self.mu.unlock();
+        if (word_index.id_to_path.items.len != self.outlines.count() or
+            !self.containsOutlinePaths(word_index.id_to_path.items))
+        {
+            var stale = word_index;
+            stale.deinit();
+            self.word_index_can_load_from_disk = false;
+            return;
+        }
         self.word_index.deinit();
         self.word_index = word_index;
         self.word_index_generation +%= 1;

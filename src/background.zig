@@ -79,64 +79,37 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
             defer explorer.mu.unlockShared();
             break :blk @as(u32, @intCast(explorer.outlines.count()));
         };
-        if (disk_hdr != null and current_count == disk_hdr.?.file_count) {
-            if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
-                explorer.adoptTrigramIndex(.{ .mmap = loaded });
-                if (shutdown.load(.acquire)) {
-                    scan_done.store(true, .release);
-                    mcp_server.setScanState(.ready);
-                    return;
-                }
-                telem.recordCodebaseStats(explorer, @intCast(@max(cio.milliTimestamp() - startup_t0, 0)));
-                const snap_path_1 = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{abs_root}) catch null;
-                defer if (snap_path_1) |p| allocator.free(p);
-                snapshot_mod.writeSnapshotDual(io, explorer, abs_root, snap_path_1 orelse "codedb.snapshot", allocator) catch |err| {
-                    std.log.warn("could not auto-write snapshot: {}", .{err});
-                };
-                const fc = blk: {
-                    explorer.mu.lockShared();
-                    defer explorer.mu.unlockShared();
-                    break :blk explorer.outlines.count();
-                };
-                if (fc > 1000 or cio.posixGetenv("CODEDB_LOW_MEMORY") != null) {
-                    explorer.releaseContents();
-                    explorer.releaseSecondaryIndexes();
-                }
-                // Shrink index allocations to reclaim ArrayList over-allocation
-                explorer.mu.lock();
-                if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
-                explorer.word_index.shrinkAllocations();
-                explorer.mu.unlock();
+        if (disk_hdr != null and current_count == disk_hdr.?.file_count and
+            explorer.reuseTrigramFromDisk(io, data_dir, allocator))
+        {
+            if (shutdown.load(.acquire)) {
                 scan_done.store(true, .release);
                 mcp_server.setScanState(.ready);
                 return;
             }
-            if (TrigramIndex.readFromDisk(io, data_dir, allocator)) |loaded| {
-                explorer.adoptTrigramIndex(.{ .heap = loaded });
-                if (shutdown.load(.acquire)) {
-                    scan_done.store(true, .release);
-                    mcp_server.setScanState(.ready);
-                    return;
-                }
-                telem.recordCodebaseStats(explorer, @intCast(@max(cio.milliTimestamp() - startup_t0, 0)));
-                const snap_path_2 = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{abs_root}) catch null;
-                defer if (snap_path_2) |p| allocator.free(p);
-                snapshot_mod.writeSnapshotDual(io, explorer, abs_root, snap_path_2 orelse "codedb.snapshot", allocator) catch |err| {
-                    std.log.warn("could not auto-write snapshot: {}", .{err});
-                };
-                const fc = blk: {
-                    explorer.mu.lockShared();
-                    defer explorer.mu.unlockShared();
-                    break :blk explorer.outlines.count();
-                };
-                if (fc > 1000 or cio.posixGetenv("CODEDB_LOW_MEMORY") != null) {
-                    explorer.releaseContents();
-                    explorer.releaseSecondaryIndexes();
-                }
-                scan_done.store(true, .release);
-                mcp_server.setScanState(.ready);
-                return;
+            telem.recordCodebaseStats(explorer, @intCast(@max(cio.milliTimestamp() - startup_t0, 0)));
+            const snap_path_1 = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{abs_root}) catch null;
+            defer if (snap_path_1) |p| allocator.free(p);
+            snapshot_mod.writeSnapshotDual(io, explorer, abs_root, snap_path_1 orelse "codedb.snapshot", allocator) catch |err| {
+                std.log.warn("could not auto-write snapshot: {}", .{err});
+            };
+            const fc = blk: {
+                explorer.mu.lockShared();
+                defer explorer.mu.unlockShared();
+                break :blk explorer.outlines.count();
+            };
+            if (fc > 1000 or cio.posixGetenv("CODEDB_LOW_MEMORY") != null) {
+                explorer.releaseContents();
+                explorer.releaseSecondaryIndexes();
             }
+            // Shrink index allocations to reclaim ArrayList over-allocation
+            explorer.mu.lock();
+            if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
+            explorer.word_index.shrinkAllocations();
+            explorer.mu.unlock();
+            scan_done.store(true, .release);
+            mcp_server.setScanState(.ready);
+            return;
         }
         // No reusable disk index (stale/missing/count mismatch) — fall
         // through to the parallel trigram build below, same as a cold scan.
