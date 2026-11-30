@@ -136,7 +136,8 @@ fn isRustLifetimeQuote(body: []const u8, i: usize) bool {
 
 fn followsRustLifetimeQuote(body: []const u8, name: []const u8) bool {
     const start = @intFromPtr(name.ptr) - @intFromPtr(body.ptr);
-    return start > 0 and body[start - 1] == '\'';
+    if (start > 0 and body[start - 1] == '\'') return true;
+    return start >= 3 and std.mem.eql(u8, body[start - 3 .. start], "'r#");
 }
 
 fn qualifierRootIsImported(qualifier: []const u8, imports: []const ImportBinding) bool {
