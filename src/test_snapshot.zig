@@ -1366,3 +1366,38 @@ test "security: snapshot section overflow and out-of-file bounds are rejected" {
     defer sections.deinit();
     try testing.expectEqual(@as(usize, 1), sections.count());
 }
+
+test "snapshot restore rejects an indexed subtree newly marked as a cache" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "custom/registry/pkg");
+    const file = "custom/registry/pkg/lib.zig";
+    const code = "pub fn cachedSymbol() void {}";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = code });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+    const snap = try std.fs.path.join(testing.allocator, &.{ root, "codedb.snapshot" });
+    defer testing.allocator.free(snap);
+    {
+        var source = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer source.deinit();
+        try source.setRoot(io, root);
+        try source.indexFile(file, code);
+        try snapshot_mod.writeSnapshot(io, &source, root, snap, testing.allocator);
+    }
+    const marker = "custom/registry/CACHEDIR.TAG";
+    for ([_][]const u8{ "not a tag", @import("project_file.zig").cache_tag_signature }, [_]bool{ true, false }) |tag, allowed| {
+        try tmp.dir.writeFile(io, .{ .sub_path = marker, .data = tag });
+        var restored = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer restored.deinit();
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        try testing.expectEqual(allowed, snapshot_mod.loadSnapshotValidated(io, snap, root, &restored, &store, testing.allocator));
+        try testing.expectEqual(allowed, restored.outlines.contains(file));
+        if (!allowed) {
+            try testing.expectEqual(@as(usize, 0), restored.outline_section_bufs.items.len);
+            try testing.expectEqual(@as(usize, 0), restored.content_section_maps.items.len);
+        }
+    }
+}
