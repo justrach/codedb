@@ -3722,3 +3722,40 @@ test "disk-backed line ranges do not reuse offsets for changed content" {
     try testing.expect(try ex.appendLineRange("fallback.zig", 2, 3, "       ", testing.allocator, &changed));
     try testing.expectEqualStrings("           2 | bbbb\n           3 | c\n", changed.items);
 }
+
+test "issue-781: explore: Rust lifetime quote breaks findBraceEnd line_end" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("lt.rs",
+        \\pub fn first<'a>(s: &'a str) -> &'a str {
+        \\    let n = s.len();
+        \\    &s[..n]
+        \\}
+        \\
+        \\pub fn second() -> u32 {
+        \\    let x = 1;
+        \\    x + 1
+        \\}
+        \\
+        \\pub fn third() {
+        \\    let c = '{';
+        \\    let d = '}';
+        \\    'outer: loop { break 'outer; }
+        \\}
+    );
+
+    var outline = (try explorer.getOutline("lt.rs", testing.allocator)).?;
+    defer outline.deinit();
+    var first_end: u32 = 0;
+    var second_end: u32 = 0;
+    var third_end: u32 = 0;
+    for (outline.symbols.items) |s| {
+        if (std.mem.eql(u8, s.name, "first")) first_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "second")) second_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "third")) third_end = s.line_end;
+    }
+    try testing.expectEqual(@as(u32, 9), second_end);
+    try testing.expectEqual(@as(u32, 4), first_end);
+    try testing.expectEqual(@as(u32, 15), third_end);
+}

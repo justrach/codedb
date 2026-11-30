@@ -2431,6 +2431,11 @@ pub const Explorer = struct {
                 }
             }
 
+            if (language == .rust and c == '\'' and i + 1 < content.len and content[i + 1] != '\\') {
+                const cp_len = std.unicode.utf8ByteSequenceLength(content[i + 1]) catch 1;
+                if (i + 1 + cp_len >= content.len or content[i + 1 + cp_len] != '\'') continue;
+            }
+
             // Check for strings
             if (c == '"' or c == '\'') {
                 in_string = c;
