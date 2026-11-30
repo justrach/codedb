@@ -58,7 +58,7 @@ verify_release_signature() {
     printf "  ${R}error: python3 is required to verify the Ed25519 release signature${N}\n" >&2
     return 1
   fi
-  python3 - "$pubkey" "$manifest_file" "$sig_file" << 'PY'
+  python3 -I -S - "$pubkey" "$manifest_file" "$sig_file" << 'PY'
 import hashlib, sys
 b = 256
 q = 2**255 - 19
@@ -936,7 +936,7 @@ main() {
   local tmp checksum_file sig_file
   tmp="$(mktemp "$INSTALL_DIR/.codedb-download.XXXXXX")"
   checksum_file="$(mktemp "$INSTALL_DIR/.codedb-checksums.XXXXXX")"
-  sig_file="$(mktemp "$INSTALL_DIR/.codedb-checksums.XXXXXX.sig")"
+  sig_file="$(mktemp "$INSTALL_DIR/.codedb-signature.XXXXXX")"
   trap 'rm -f "$tmp" "$checksum_file" "$sig_file"' EXIT
   if curl -fsSL -A 'codedb-installer' "$url" -o "$tmp" 2>/dev/null; then
     # Keep any existing binary until the downloaded bytes are verified.

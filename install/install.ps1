@@ -94,23 +94,8 @@ try {
   if (-not $python) {
     throw "python3 is required to verify the Ed25519 release signature"
   }
-  # `irm ... | iex` leaves $PSScriptRoot empty; Join-Path then throws under
-  # StrictMode before the inline verifier can run. Only resolve a file path
-  # when this script was actually loaded from disk.
-  $verifyScript = $null
-  if ($PSScriptRoot) {
-    $verifyScript = Join-Path $PSScriptRoot "..\scripts\ed25519_pure.py"
-    if (-not (Test-Path -LiteralPath $verifyScript)) {
-      $verifyScript = Join-Path $PSScriptRoot "ed25519_pure.py"
-    }
-  }
-  if ($verifyScript -and (Test-Path -LiteralPath $verifyScript)) {
-    & $python.Source $verifyScript verify $releasePublicKey $downloadedChecksums $downloadedChecksumsSig
-    if ($LASTEXITCODE -ne 0) {
-      throw "Release signature verification failed"
-    }
-  } else {
-    $inline = @'
+  # Use the same embedded verifier for saved and streamed installers.
+  $inline = @'
 import hashlib, sys
 b=256; q=2**255-19; l=2**252+27742317777372353535851937790883648493
 def inv(x): return pow(x,q-2,q)
@@ -153,12 +138,11 @@ if s>=l: sys.exit(1)
 h=int.from_bytes(hashlib.sha512(sig[:32]+pk+msg).digest(),"little")
 sys.exit(0 if enc(smul(B,s))==enc(add(smul(a,h),r)) else 1)
 '@
-    $inlinePath = Join-Path $downloadDir "verify.py"
-    Set-Content -LiteralPath $inlinePath -Value $inline -Encoding ascii
-    & $python.Source $inlinePath $releasePublicKey $downloadedChecksums $downloadedChecksumsSig
-    if ($LASTEXITCODE -ne 0) {
-      throw "Release signature verification failed"
-    }
+  $inlinePath = Join-Path $downloadDir "verify.py"
+  Set-Content -LiteralPath $inlinePath -Value $inline -Encoding ascii
+  & $python.Source -I -S $inlinePath $releasePublicKey $downloadedChecksums $downloadedChecksumsSig
+  if ($LASTEXITCODE -ne 0) {
+    throw "Release signature verification failed"
   }
   Write-Host "  verify    Ed25519 signature OK"
 

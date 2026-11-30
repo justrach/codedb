@@ -41,20 +41,25 @@ def main():
     assert "CODEDB_INSTALL_CLIENTS" in src
     assert "CODEDB_INSTALL_HOOKS" in src
     ps1 = (ROOT / "install/install.ps1").read_text()
-    assert "if ($PSScriptRoot)" in ps1
-    assert "irm ... | iex" in ps1 or "leaves $PSScriptRoot empty" in ps1
-    join_ps = [line for line in ps1.splitlines() if "Join-Path $PSScriptRoot" in line]
-    assert join_ps, ps1
-    root_guard_at = ps1.find("if ($PSScriptRoot)")
-    first_join_at = ps1.find("Join-Path $PSScriptRoot")
-    assert root_guard_at != -1 and first_join_at != -1 and root_guard_at < first_join_at
+    assert "$PSScriptRoot" not in ps1
+    assert "ed25519_pure.py" not in ps1
+    assert "& $python.Source -I -S $inlinePath " in ps1
+    assert 'mktemp "$INSTALL_DIR/.codedb-signature.XXXXXX"' in src
+    # The signed manifest used by the Windows installer verifies with stdlib alone.
+    verifier = ps1.split("$inline = @'\n", 1)[1].split("\n'@", 1)[0]
+    with tempfile.TemporaryDirectory(prefix="codedb-win-verifier-") as directory:
+        manifest = Path(directory) / "checksums.sha256"
+        sig = Path(directory) / "checksums.sha256.sig"
+        manifest.write_bytes(b"test manifest\n")
+        sig.write_bytes(signature(manifest.read_bytes(), TEST_SEED))
+        subprocess.run([sys.executable, "-I", "-S", "-c", verifier, TEST_PUB, manifest, sig], check=True)
     payload = b"#!/bin/sh\nexit 0\n"
     digest = hashlib.sha256(payload).hexdigest()
     with tempfile.TemporaryDirectory(prefix="codedb-installer-") as directory:
         root = Path(directory)
         commands = root / "commands"
         commands.mkdir()
-        for command in ("mkdir", "mktemp", "awk", "rm", "mv", "chmod", "cat", "file", "dirname", "basename", "head", "sed", "grep"):
+        for command in ("mkdir", "mktemp", "awk", "rm", "mv", "chmod", "cat", "file", "dirname", "basename", "head", "sed", "grep", "jq"):
             resolved = shutil.which(command)
             if resolved:
                 (commands / command).symlink_to(resolved)
@@ -113,11 +118,11 @@ else:
         )
         curl.chmod(0o755)
 
-        def run_installer(scenario, target, fixture_home, extra_env=None, extra_path=""):
+        def run_installer(scenario, target, fixture_home, extra_env=None):
             env = {k: v for k, v in os.environ.items() if not k.startswith("CODEDB_")}
             env.update(
                 HOME=str(fixture_home),
-                PATH=str(commands) + extra_path,
+                PATH=str(commands),
                 CODEDB_DIR=str(target),
                 CODEDB_VERSION="0.2.5855",
                 CODEDB_RELEASE_PUBKEY=TEST_PUB,
@@ -166,12 +171,10 @@ else:
             claude_config = fixture_home / ".claude.json"
             existing_config = json.dumps({"mcpServers": {"other": {"command": "other-tool"}}})
             extra = {}
-            extra_path = ""
             if scenario in ("mismatch", "trailing-field"):
                 claude_config.write_text(existing_config)
                 extra = {"CODEDB_INSTALL_DEEPWIKI": "0"}
-                extra_path = os.pathsep + os.environ["PATH"]
-            done = run_installer(scenario, target, fixture_home, extra_env=extra, extra_path=extra_path)
+            done = run_installer(scenario, target, fixture_home, extra_env=extra)
             success = scenario == "valid"
             assert (done.returncode == 0) == success, (scenario, done.stdout, done.stderr)
             assert binary.read_bytes() == (payload if success else b"existing installation\n"), scenario
@@ -229,7 +232,7 @@ else:
         }
         default_env.update(
             HOME=str(fixture_home),
-            PATH=str(commands) + os.pathsep + os.environ["PATH"],
+            PATH=str(commands),
             CODEDB_DIR=str(normal_target),
             CODEDB_VERSION="0.2.5855",
             CODEDB_RELEASE_PUBKEY=TEST_PUB,
