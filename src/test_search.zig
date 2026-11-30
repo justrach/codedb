@@ -2704,9 +2704,7 @@ test "skip-trigram: adoptTrigramBase keeps freshness-reindexed files as a maskin
     try explorer.indexFileSkipTrigram("src/stable.zig", "const s = 2; // stabletok\n");
     try explorer.indexFile("src/changed.zig", "const new = 1; // freshtok\n");
 
-    const base = MmapTrigramIndex.initFromDisk(io, tmp_path, testing.allocator) orelse
-        return error.MmapInitFailed;
-    explorer.adoptTrigramBase(base);
+    try testing.expect(explorer.reuseTrigramFromDisk(io, tmp_path, testing.allocator));
 
     // Both files are now trigram-covered: the scan set must be empty.
     try testing.expectEqual(@as(usize, 0), explorer.skipTrigramFileCount());
@@ -2725,6 +2723,46 @@ test "skip-trigram: adoptTrigramBase keeps freshness-reindexed files as a maskin
     defer freeSearchResults(stable);
     try testing.expectEqual(@as(usize, 1), stable.len);
     try testing.expectEqualStrings("src/stable.zig", stable[0].path);
+}
+
+test "warm restore rejects stale sidecar paths and retains source search coverage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+
+    const source = "src/app.zig";
+    const dependency = "registry/lib.zig";
+    const content = "const value = 1; // sharedword";
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.indexFileSkipTrigram(source, content);
+
+    // The snapshot and both sidecars have equal file counts but different paths.
+    var tri = TrigramIndex.init(testing.allocator);
+    defer tri.deinit();
+    try tri.indexFile(dependency, content);
+    try tri.writeToDisk(io, tmp_path, null);
+    try testing.expect(!explorer.reuseTrigramFromDisk(io, tmp_path, testing.allocator));
+    try testing.expect(explorer.skip_trigram_files.contains(source));
+
+    var words = WordIndex.init(testing.allocator);
+    try words.indexFile(dependency, content);
+    explorer.markWordIndexIncomplete(true);
+    explorer.replaceWordIndex(words);
+    try testing.expect(!explorer.wordIndexCanLoadFromDisk());
+    try testing.expect(!explorer.wordIndexIsComplete());
+
+    const hits = try explorer.searchContent("sharedword", testing.allocator, 10);
+    defer freeSearchResults(hits);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqualStrings(source, hits[0].path);
+
+    tri.removeFile(dependency);
+    try tri.indexFile(source, content);
+    try tri.writeToDisk(io, tmp_path, null);
+    try testing.expect(explorer.reuseTrigramFromDisk(io, tmp_path, testing.allocator));
+    try testing.expectEqual(@as(usize, 0), explorer.skipTrigramFileCount());
 }
 
 test "skip-trigram: rebuildTrigrams prunes the files it just covered" {

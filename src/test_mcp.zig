@@ -191,12 +191,7 @@ fn buildCliForHelpTests() !void {
     try testing.expect(build.term.Exited == 0);
 }
 
-test "windows cli-daemon auto-spawn proxies next query from unicode root" {
-    // POSIX uses the Unix-socket daemon path. This test exercises the Windows
-    // behavior-equivalent path: detached CreateProcessW startup plus named-pipe
-    // proxying for the next process.
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
-
+test "cli-daemon auto-spawn requires a successful cold query and serves the next query" {
     try buildCliForHelpTests();
 
     var tmp = testing.tmpDir(.{});
@@ -232,15 +227,43 @@ test "windows cli-daemon auto-spawn proxies next query from unicode root" {
     cio.posixSetenv("HOME", test_home);
     cio.posixSetenv("USERPROFILE", test_home);
 
+    const g_daemon = EnvVarGuard.save("CODEDB_NO_CLI_DAEMON");
+    defer g_daemon.restore();
+    cio.posixUnsetenv("CODEDB_NO_CLI_DAEMON");
+
+    const g_quiet = EnvVarGuard.save("CODEDB_QUIET");
+    defer g_quiet.restore();
+    cio.posixUnsetenv("CODEDB_QUIET");
+
+    const failed = try cio.runCapture(.{
+        .allocator = testing.allocator,
+        .argv = &.{ builtCodedbExe(), project_root, "tree", "unexpected" },
+        .max_output_bytes = 64 * 1024,
+    });
+    defer testing.allocator.free(failed.stdout);
+    defer testing.allocator.free(failed.stderr);
+    try testing.expect(failed.term == .Exited and failed.term.Exited == 1);
+    try testing.expect(std.mem.indexOf(u8, failed.stdout, "unexpected extra argument") != null);
+
+    const data_dir = try bootstrap_mod.getDataDir(io, testing.allocator, project_root);
+    defer testing.allocator.free(data_dir);
+    var cache = try std.Io.Dir.cwd().openDir(io, data_dir, .{});
+    defer cache.close(io);
+    // The spawn probe itself creates this file before a child is launched.
+    try testing.expectError(error.FileNotFound, cache.statFile(io, "cli-daemon.lock", .{}));
+
     const cold = try cio.runCapture(.{
         .allocator = testing.allocator,
-        .argv = &.{ builtCodedbExe(), project_root, "status" },
+        .argv = &.{ builtCodedbExe(), project_root, "find", "sampleSymbolForDaemon" },
         .max_output_bytes = 64 * 1024,
     });
     defer testing.allocator.free(cold.stdout);
     defer testing.allocator.free(cold.stderr);
     try testing.expect(cold.term == .Exited);
     try testing.expectEqual(@as(u8, 0), cold.term.Exited);
+    try testing.expect(std.mem.indexOf(u8, cold.stdout, "src/sample.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, cold.stdout, "loaded snapshot") != null);
+    _ = try cache.statFile(io, "cli-daemon.lock", .{});
 
     var warm_seen = false;
     var attempts: usize = 0;
@@ -263,9 +286,13 @@ test "windows cli-daemon auto-spawn proxies next query from unicode root" {
         }
     }
 
-    // Let the short-idle detached daemon release files before tmp cleanup on Windows.
-    cio.sleepMs(900);
     try testing.expect(warm_seen);
+    // The daemon releases its project lock on idle exit.
+    for (0..30) |_| {
+        if (cli_proxy_mod.daemonLockAvailable(data_dir)) return;
+        cio.sleepMs(100);
+    }
+    return error.DaemonDidNotExit;
 }
 
 test "issue-59: telemetry writes session, tool, and codebase stats ndjson" {

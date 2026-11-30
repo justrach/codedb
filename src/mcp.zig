@@ -245,13 +245,7 @@ fn loadProjectTrigramFromDiskIfPresent(io: std.Io, explorer: *Explorer, project_
     const data_dir = getProjectDataDir(allocator, project_path) orelse return;
     defer allocator.free(data_dir);
 
-    if (idx.MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
-        explorer.adoptTrigramBase(loaded);
-    } else if (heap_files == 0) {
-        if (idx.TrigramIndex.readFromDisk(io, data_dir, allocator)) |loaded| {
-            explorer.adoptTrigramIndex(.{ .heap = loaded });
-        }
-    }
+    _ = explorer.reuseTrigramFromDisk(io, data_dir, allocator);
 }
 
 fn loadProjectWordIndexFromDiskIfPresent(io: std.Io, explorer: *Explorer, project_path: []const u8, allocator: std.mem.Allocator) void {

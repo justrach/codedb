@@ -22,6 +22,53 @@ pub fn prepareNoFollowFile(file: *std.Io.File) void {
     if (builtin.os.tag == .windows) file.flags.nonblocking = true;
 }
 
+pub const cache_tag_name = "CACHEDIR.TAG";
+pub const cache_tag_signature = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The Cache Directory Tagging Specification defines a fixed 43-byte prefix.
+/// Cargo permits arbitrary registry locations and appends a comment to the tag.
+pub fn isTaggedCacheDir(io: std.Io, dir: std.Io.Dir) bool {
+    const file: std.Io.File = if (comptime builtin.os.tag == .macos or builtin.os.tag == .linux) blk: {
+        // A marker may be a symlink or FIFO. Inspect the opened object without
+        // following the link or waiting for a pipe writer.
+        const fd = std.posix.openat(dir.handle, cache_tag_name, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+            .CLOEXEC = true,
+        }, 0) catch return false;
+        break :blk .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    } else blk: {
+        const st = dir.statFile(io, cache_tag_name, .{ .follow_symlinks = false }) catch return false;
+        if (st.kind != .file) return false;
+        var f = dir.openFile(io, cache_tag_name, .{ .follow_symlinks = false, .allow_directory = false }) catch return false;
+        prepareNoFollowFile(&f);
+        break :blk f;
+    };
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    if (stat.kind != .file or stat.size < cache_tag_signature.len) return false;
+    var prefix: [cache_tag_signature.len]u8 = undefined;
+    const n = file.readPositionalAll(io, &prefix, 0) catch return false;
+    return n == prefix.len and std.mem.eql(u8, &prefix, cache_tag_signature);
+}
+
+/// Check a canonical, slash-separated directory path below the project root.
+/// Used for direct index requests and aliases that can jump over a tagged parent.
+pub fn hasTaggedCacheAncestor(io: std.Io, root: std.Io.Dir, relative_dir: []const u8) bool {
+    if (isTaggedCacheDir(io, root)) return true;
+    var current = root;
+    defer if (current.handle != root.handle) current.close(io);
+    var components = std.mem.tokenizeScalar(u8, relative_dir, '/');
+    while (components.next()) |name| {
+        const child = current.openDir(io, name, .{ .follow_symlinks = false }) catch return false;
+        if (current.handle != root.handle) current.close(io);
+        current = child;
+        if (isTaggedCacheDir(io, current)) return true;
+    }
+    return false;
+}
+
 pub fn rootIsAllowed(io: std.Io, dir: std.Io.Dir) bool {
     var root_buf: [max_path_bytes]u8 = undefined;
     const root_len = dir.realPath(io, &root_buf) catch return false;

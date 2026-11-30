@@ -90,6 +90,7 @@ const FileState = struct {
 
 pub const FileMap = std.StringHashMap(FileState);
 pub const DirState = struct {
+    tagged_cache: bool = false,
     policy_fingerprint: u64 = 0,
     requires_polling: bool = false,
     mtime_ns: i128,
@@ -355,7 +356,7 @@ fn isPortablePathSep(ch: u8) bool {
 /// Return a slash-normalized repository-relative spelling for a canonical
 /// target. Windows realPath uses backslashes, but every sensitive-path and
 /// skip policy in codedb intentionally consumes portable forward slashes.
-fn canonicalTargetRelative(root: []const u8, target: []const u8, normalized: []u8) ?[]const u8 {
+pub fn canonicalTargetRelative(root: []const u8, target: []const u8, normalized: []u8) ?[]const u8 {
     if (!isWithinCanonicalRoot(root, target) or target.len == root.len) return null;
     var start = root.len;
     while (start < target.len and isPortablePathSep(target[start])) start += 1;
@@ -446,13 +447,19 @@ test "issue-754: reconcile drops previously indexed .worktrees files" {
 /// visible path and canonical repo-relative target to satisfy the indexing
 /// filters. File symlinks themselves are skipped; this additionally protects
 /// regular files reached through an allowed directory symlink.
-fn resolvedFileTargetAllowed(io: std.Io, root_dir: std.Io.Dir, canonical_root: []const u8, alias_path: []const u8) bool {
+fn resolvedFileTargetAllowed(io: std.Io, root_dir: std.Io.Dir, canonical_root: []const u8, alias_path: []const u8, check_cache_ancestors: bool) bool {
     if (canonical_root.len == 0 or shouldSkip(alias_path) or shouldSkipFile(alias_path)) return false;
     var target_buf: [std.fs.max_path_bytes]u8 = undefined;
     const target_len = root_dir.realPathFile(io, alias_path, &target_buf) catch return false;
     var normalized_buf: [std.fs.max_path_bytes]u8 = undefined;
     const target_rel = canonicalTargetRelative(canonical_root, target_buf[0..target_len], &normalized_buf) orelse return false;
-    return !shouldSkip(target_rel) and !shouldSkipFile(target_rel);
+    if (shouldSkip(target_rel) or shouldSkipFile(target_rel)) return false;
+    if (check_cache_ancestors) {
+        if (project_file.hasTaggedCacheAncestor(io, root_dir, parentRel(target_rel))) return false;
+        if (!std.mem.eql(u8, alias_path, target_rel) and
+            project_file.hasTaggedCacheAncestor(io, root_dir, parentRel(alias_path))) return false;
+    }
+    return true;
 }
 
 fn resolvedDirectoryTargetAllowed(io: std.Io, root_dir: std.Io.Dir, canonical_root: []const u8, alias_path: []const u8) bool {
@@ -475,6 +482,8 @@ pub const FilteredWalker = struct {
         through_symlink: bool,
     };
 
+    root: std.Io.Dir,
+    root_tagged: bool,
     stack: std.ArrayList(StackItem),
     name_buffer: std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -493,11 +502,14 @@ pub const FilteredWalker = struct {
 
     pub fn init(io: std.Io, root: std.Io.Dir, allocator: std.mem.Allocator) !FilteredWalker {
         var self = FilteredWalker{
+            .root = root,
+            .root_tagged = project_file.isTaggedCacheDir(io, root),
             .stack = .empty,
             .name_buffer = .empty,
             .allocator = allocator,
             .io = io,
         };
+        if (self.root_tagged) return self;
         try self.stack.append(allocator, .{
             .dir_handle = root,
             .iter = root.iterate(),
@@ -631,6 +643,7 @@ pub const FilteredWalker = struct {
         // visited first hide the other one.  The root itself is pre-claimed,
         // so an alias back to it is still rejected.
         if (!opened_as_alias) return false;
+        if (project_file.hasTaggedCacheAncestor(self.io, self.root, parentRel(target_rel))) return null;
         const gop = self.visited_real_paths.getOrPut(self.allocator, real_target) catch return null;
         if (gop.found_existing) return null;
         const dup = self.allocator.dupe(u8, real_target) catch {
@@ -662,6 +675,10 @@ pub const FilteredWalker = struct {
                         sub.close(self.io);
                         continue;
                     };
+                    if (project_file.isTaggedCacheDir(self.io, sub)) {
+                        sub.close(self.io);
+                        continue;
+                    }
                     try self.loadNestedGitignore(sub, visible_path);
                     errdefer sub.close(self.io);
                     const saved_len = self.name_buffer.items.len;
@@ -709,6 +726,10 @@ pub const FilteredWalker = struct {
                         sub.close(self.io);
                         continue;
                     }
+                    if (project_file.isTaggedCacheDir(self.io, sub)) {
+                        sub.close(self.io);
+                        continue;
+                    }
                     try self.loadNestedGitignore(sub, visible_path);
                     errdefer sub.close(self.io);
                     const saved_len_sym = self.name_buffer.items.len;
@@ -728,7 +749,7 @@ pub const FilteredWalker = struct {
                 // This also checks ordinary files reached through an allowed
                 // directory symlink, so a safe directory alias cannot expose a
                 // sensitive canonical target nested below it.
-                if (top.through_symlink and !resolvedFileTargetAllowed(self.io, top.dir_handle, self.real_root, entry.name)) continue;
+                if (top.through_symlink and !resolvedFileTargetAllowed(self.io, top.dir_handle, self.real_root, entry.name, false)) continue;
 
                 // Build full relative path by appending filename
                 if (self.dir_prefix_len > 0)
@@ -804,6 +825,75 @@ test "issue-704: index walker honors double-star, nested gitignore, and negation
     }
     try testing.expect(saw_keep);
     try testing.expect(saw_important);
+}
+
+test "tagged cache is pruned during cold walks and reconciled when the marker changes" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".custom/registry/src");
+    const dependency = ".custom/registry/src/lib.zig";
+    const marker = ".custom/registry/CACHEDIR.TAG";
+    try tmp.dir.writeFile(io, .{ .sub_path = dependency, .data = "pub const dependency = 1;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.zig", .data = "pub const app = 1;" });
+    try tmp.dir.writeFile(io, .{ .sub_path = marker, .data = "ordinary file" });
+    if (builtin.os.tag != .windows) try tmp.dir.symLink(io, ".custom/registry/src", "alias", .{ .is_directory = true });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var known = FileMap.init(alloc);
+    var dirs = DirMap.init(alloc);
+    var queue = EventQueue{};
+    try incrementalDiffInner(io, &store, &explorer, &queue, &known, &dirs, root, alloc, alloc);
+    try testing.expect(known.contains(dependency));
+    try testing.expect(dirs.contains(".custom/registry/src"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = marker, .data = project_file.cache_tag_signature ++ "\n# Cargo cache" });
+    var walker = try FilteredWalker.init(io, tmp.dir, alloc);
+    defer walker.deinit();
+    const app = (try walker.next()).?;
+    try testing.expectEqualStrings("app.zig", app.path);
+    try testing.expect((try walker.next()) == null);
+
+    var dirty = DirtySet.init(alloc);
+    try dirty.put(marker, {});
+    try incrementalDiffEvents(io, &store, &explorer, &queue, &known, &dirs, root, alloc, alloc, &dirty);
+    try testing.expect(!known.contains(dependency));
+    try testing.expect(!dirs.contains(".custom/registry/src"));
+    try testing.expect(known.contains("app.zig"));
+    try testing.expect(!indexMissingFile(io, &store, &explorer, dependency));
+    if (builtin.os.tag != .windows) {
+        try testing.expect(!indexMissingFile(io, &store, &explorer, "alias/lib.zig"));
+    }
+
+    try tmp.dir.deleteFile(io, marker);
+    try incrementalDiffEvents(io, &store, &explorer, &queue, &known, &dirs, root, alloc, alloc, &dirty);
+    try testing.expect(known.contains(dependency));
+}
+
+test "tagged cache at the project root requires a regular marker" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.rs", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tag.txt", .data = project_file.cache_tag_signature });
+    try tmp.dir.symLink(io, "tag.txt", project_file.cache_tag_name, .{});
+    try std.testing.expect(!project_file.isTaggedCacheDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, project_file.cache_tag_name);
+    try tmp.dir.rename("tag.txt", tmp.dir, project_file.cache_tag_name, io);
+    var walker = try FilteredWalker.init(io, tmp.dir, std.testing.allocator);
+    defer walker.deinit();
+    try std.testing.expect((try walker.next()) == null);
 }
 
 test "issue-704: nested gitignore content change removes cached indexed files" {
@@ -2709,7 +2799,10 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
             // Re-list every cached directory: a policy removal can expose
             // entries that were absent from both the file and parent indexes.
             var dit = dirs.keyIterator();
-            while (dit.next()) |path| dirty.put(path.*, {}) catch {};
+            while (dit.next()) |path| {
+                const copy = wait_arena.allocator().dupe(u8, path.*) catch continue;
+                dirty.put(copy, {}) catch {};
+            }
             last_policy_states = policy_states;
         }
 
@@ -2962,6 +3055,23 @@ fn incrementalDiffSelected(
     }
     try walkRel(io, store, explorer, queue, known, dirs, &ignore, dir, "", persistent, tmp, &parents, dirty, false, 0, false);
 
+    // The parent index borrows directory keys throughout the walk. Retire
+    // watches below newly tagged caches only after traversal has finished.
+    if (dirs) |dir_map| {
+        for (parents.newly_tagged.items) |prefix| {
+            var obsolete: std.ArrayList([]const u8) = .empty;
+            var paths = dir_map.keyIterator();
+            while (paths.next()) |path| {
+                if (path.len > prefix.len and (prefix.len == 0 or
+                    (std.mem.startsWith(u8, path.*, prefix) and path.*[prefix.len] == '/')))
+                    try obsolete.append(tmp, path.*);
+            }
+            for (obsolete.items) |path| {
+                if (dir_map.fetchRemove(path)) |kv| persistent.free(kv.key);
+            }
+        }
+    }
+
     // Detect deleted files
     var to_remove: std.ArrayList([]const u8) = .empty;
     defer to_remove.deinit(tmp);
@@ -3059,6 +3169,7 @@ fn applyKnownFile(
 
 const ParentIndex = struct {
     content_arena: ?*std.heap.ArenaAllocator = null,
+    newly_tagged: std.ArrayList([]const u8) = .empty,
     files: std.StringHashMap(std.ArrayList([]const u8)),
     child_dirs: std.StringHashMap(std.StringHashMap(void)),
     affected: ?DirtySet = null,
@@ -3163,7 +3274,7 @@ fn retainUnchangedChild(
     if (affected.contains(child)) return false;
     const cached = (dirs orelse return false).get(child) orelse return false;
     const stat = listing.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
-    if (stat.kind != .directory or stat.inode != cached.inode or
+    if (cached.tagged_cache or stat.kind != .directory or stat.inode != cached.inode or
         stat.mtime.nanoseconds != cached.mtime_ns or stat.ctime.nanoseconds != cached.ctime_ns) return false;
     var policy_hash = std.hash.Wyhash.init(policy_fingerprint);
     std.hash.autoHash(&policy_hash, dirState(io, listing, try joinRel(tmp, name, ".gitignore")));
@@ -3184,7 +3295,7 @@ fn walkRel(
     prefix: []const u8,
     persistent: std.mem.Allocator,
     tmp: std.mem.Allocator,
-    parents: *const ParentIndex,
+    parents: *ParentIndex,
     dirty: ?*const DirtySet,
     through_symlink: bool,
     inherited_policy: u64,
@@ -3204,6 +3315,23 @@ fn walkRel(
         const opened_as_alias = ignore.claimOpenedDirectory(listing, prefix) orelse return;
         effective_through_symlink = effective_through_symlink or opened_as_alias;
     }
+    // Keep the boundary observable so removing the tag re-admits this tree.
+    // Leave its files unseen so reconciliation evicts any formerly indexed data.
+    if (if (prefix.len == 0) ignore.root_tagged else project_file.isTaggedCacheDir(io, listing)) {
+        if (dirs) |dir_map| {
+            if (dirState(io, listing, "")) |state| {
+                var cached = state;
+                cached.tagged_cache = true;
+                if (dir_map.get(prefix)) |previous| {
+                    if (!previous.tagged_cache) {
+                        try parents.newly_tagged.append(tmp, try tmp.dupe(u8, prefix));
+                    }
+                }
+                rememberDirState(dir_map, persistent, prefix, cached);
+            }
+        }
+        return;
+    }
     // Include inherited and nested ignore-file identities in the cached view.
     // A policy change invalidates descendants even when their directories
     // have unchanged metadata; unrelated events can retain clean subtrees.
@@ -3220,7 +3348,7 @@ fn walkRel(
         state.requires_polling = effective_through_symlink or !macos_events.sameVolume(dir, listing);
     }
     const cached_dir_state = if (dirs) |d| d.get(prefix) else null;
-    const policy_changed = inherited_policy_changed or cached_dir_state == null or
+    const policy_changed = inherited_policy_changed or cached_dir_state == null or cached_dir_state.?.tagged_cache or
         cached_dir_state.?.policy_fingerprint != policy_fingerprint or
         try policyEventDirty(dirty, prefix, tmp);
     const force_scan = policy_changed or dirtyForcesDirectoryScan(dirty, known, prefix);
@@ -3249,7 +3377,7 @@ fn walkRel(
                 }
                 debug_unchanged_file_stats += 1;
                 const local_name = std.fs.path.basename(path);
-                if (effective_through_symlink and !resolvedFileTargetAllowed(io, listing, ignore.real_root, local_name)) continue;
+                if (effective_through_symlink and !resolvedFileTargetAllowed(io, listing, ignore.real_root, local_name, false)) continue;
                 const stat = listing.statFile(io, local_name, .{ .follow_symlinks = false }) catch continue;
                 if (stat.kind != .file) continue;
                 try applyKnownFile(io, store, explorer, queue, known, listing, path, local_name, stat, dirtyForcesFileRead(dirty, prefix, path), parents.content_arena.?, ignore.real_root);
@@ -3289,7 +3417,7 @@ fn walkRel(
         const rel = try joinRel(tmp, prefix, entry.name);
         if (ignore.hasIgnoreRules() and ignore.isIgnored(rel, false)) continue;
         if (shouldSkipFile(rel)) continue;
-        if (effective_through_symlink and !resolvedFileTargetAllowed(io, listing, ignore.real_root, entry.name)) continue;
+        if (effective_through_symlink and !resolvedFileTargetAllowed(io, listing, ignore.real_root, entry.name, false)) continue;
         const stat = listing.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file) continue;
         if (known.getEntry(rel)) |known_entry| {
@@ -3352,7 +3480,7 @@ pub fn indexMissingFile(io: std.Io, store: ?*Store, explorer: *Explorer, path: [
     const root_dir = explorer.root_dir orelse return false;
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = root_dir.realPathFile(io, ".", &root_buf) catch return false;
-    if (!resolvedFileTargetAllowed(io, root_dir, root_buf[0..root_len], path)) return false;
+    if (!resolvedFileTargetAllowed(io, root_dir, root_buf[0..root_len], path, true)) return false;
     const stat = root_dir.statFile(io, path, .{ .follow_symlinks = false }) catch return false;
     if (stat.kind != .file) return false;
     if (stat.size > max_indexed_file_bytes) return false;
@@ -3523,7 +3651,7 @@ fn drainNotifyFileFrom(
             break :blk std.mem.trimStart(u8, path[root.len..], "/");
         } else path;
         if (shouldSkipFile(rel)) continue;
-        if (!resolvedFileTargetAllowed(io, dir, root, rel)) continue;
+        if (!resolvedFileTargetAllowed(io, dir, root, rel, true)) continue;
 
         // Skip re-indexing if file hasn't changed since last known state (#228)
         const stat = dir.statFile(io, rel, .{ .follow_symlinks = false }) catch continue;
