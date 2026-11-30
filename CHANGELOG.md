@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.5866 - 2026-11-30
+
+- Skip dependency caches marked with a valid `CACHEDIR.TAG`, including custom Cargo registries. Indexing, watcher updates and snapshot restore honor the marker. Search rejects stale sidecars containing excluded paths.
+- Start the CLI daemon after a successful cold query so a single request does not trigger two simultaneous index builds.
+- Fix semantic index directory sync on Linux.
+
 ## 0.2.5864 - 2026-11-10
 
 - Add a Lean 4 formal verification suite (`lean-proofs/`) modeling OpenPuffer HNSW insertion/search kernels and CodeDB search/cache/ownership state machines across 373 finite state-cube checks and universal theorems (`./lean-proofs/verify.sh`).
