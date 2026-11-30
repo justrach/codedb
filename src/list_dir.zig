@@ -4,7 +4,7 @@
 //! itself: depth-1 seed, lazy BFS expand, `.gitignore` + `.git/info/exclude`,
 //! 10k-char budget, collapsed subtree summaries. `.git` is omitted. Other
 //! dotfiles stay visible but sort after non-dot dirs; files follow dirs.
-//! Agent/cache dirs (`.graff`, `node_modules`, …) are listed without
+//! Agent/cache dirs (`.graff`, `node_modules`, or a valid `CACHEDIR.TAG`) are listed without
 //! descending unless they are the requested path. Keep aligned with
 //! codegraff's in-process `codedb list_dir` (src/list_dir.zig there) — #696.
 
@@ -181,6 +181,7 @@ fn fill(w: *Walk, node: *Node) !void {
     };
     defer if (owned_dir) |opened| opened.close(w.io);
     if (!openedDirectoryAllowed(w, dir)) return;
+    if (node.parent != null and project_file.isTaggedCacheDir(w.io, dir)) return;
 
     var names: std.ArrayList(struct { name: []const u8, is_dir: bool }) = .empty;
     var it = dir.iterate();
@@ -714,6 +715,29 @@ test "collapse .graff without walking it; explicit path still lists inner files"
     const inner = try listUnder(io, a, abs, ".graff");
     try std.testing.expect(std.mem.indexOf(u8, inner, "noise.jsonl") != null);
     try std.testing.expect(std.mem.indexOf(u8, inner, "- behavior/") != null);
+}
+
+test "list_dir collapses a tagged cache while preserving explicit access" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".custom/registry");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".custom/registry/CACHEDIR.TAG", .data = "Signature: 8a477f597d28d172789f06886806bc55\n# Cargo registry\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".custom/registry/cached.rs", .data = "" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/CACHEDIR.TAG", .data = "example only\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.rs", .data = "" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = try tmpAbs(io, &tmp, &buf);
+    const listing = try listUnder(io, arena.allocator(), abs, ".");
+    try std.testing.expect(std.mem.indexOf(u8, listing, "registry/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listing, "cached.rs") == null);
+    try std.testing.expect(std.mem.indexOf(u8, listing, "main.rs") != null);
+    const cache = try listUnder(io, arena.allocator(), abs, ".custom/registry");
+    try std.testing.expect(std.mem.indexOf(u8, cache, "cached.rs") != null);
 }
 
 test "issue-754: collapse .worktrees; worktree checkout path still lists src" {
