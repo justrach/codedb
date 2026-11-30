@@ -179,7 +179,9 @@ fn writeTreeJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), explo
 }
 
 fn writeJsonEscaped(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
-    if (std.mem.indexOfAny(u8, s, "\"\\\n\r\t") == null) {
+    for (s) |c| {
+        if (c < 0x20 or c == '"' or c == '\\') break;
+    } else {
         try out.appendSlice(alloc, s);
         return;
     }
