@@ -134,6 +134,11 @@ fn isRustLifetimeQuote(body: []const u8, i: usize) bool {
     return close >= body.len or body[close] != '\'';
 }
 
+fn followsRustLifetimeQuote(body: []const u8, name: []const u8) bool {
+    const start = @intFromPtr(name.ptr) - @intFromPtr(body.ptr);
+    return start > 0 and body[start - 1] == '\'';
+}
+
 fn qualifierRootIsImported(qualifier: []const u8, imports: []const ImportBinding) bool {
     const dot = std.mem.indexOfScalar(u8, qualifier, '.') orelse qualifier.len;
     const root = qualifier[0..dot];
@@ -263,6 +268,7 @@ fn extractCalleesImpl(allocator: std.mem.Allocator, body: []const u8, zig_multil
         }
         if (c != '(') continue;
         const parsed = calleeBeforeOpenParen(body, i) orelse continue;
+        if (rust and followsRustLifetimeQuote(body, parsed.callee.name)) continue;
         const g = try seen.getOrPut(parsed.key);
         if (!g.found_existing) try out.append(allocator, parsed.callee);
     }
@@ -306,6 +312,7 @@ fn extractCalleeNames(allocator: std.mem.Allocator, body: []const u8, rust: bool
         if (start == end) continue;
         const name = body[start..end];
         if (!isIdentStart(name[0]) or isCallKeyword(name)) continue;
+        if (rust and followsRustLifetimeQuote(body, name)) continue;
         const g = try seen.getOrPut(name);
         if (!g.found_existing) try out.append(allocator, .{ .name = name });
     }
@@ -724,6 +731,7 @@ fn appendResolvedBodyEdges(
         if (start == end) continue;
         const name = f.body[start..end];
         if (!isIdentStart(name[0]) or isCallKeyword(name)) continue;
+        if (rust and followsRustLifetimeQuote(f.body, name)) continue;
         const candidates = resolve.get(name) orelse continue;
         const parsed = if (start > 0 and f.body[start - 1] == '.')
             calleeBeforeOpenParen(f.body, i) orelse continue

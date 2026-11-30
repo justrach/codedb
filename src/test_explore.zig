@@ -135,6 +135,30 @@ test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
     defer approx.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), approx.items.len);
 
+    const unit_body = "fn scan(&self, marker: &'ctx ()) { token(); }";
+    const unit = try codegraph.extractCalleesForPath(testing.allocator, unit_body, "src/lib.rs");
+    defer testing.allocator.free(unit);
+    var found_token = false;
+    for (unit) |c| {
+        try testing.expect(!std.mem.eql(u8, c.name, "ctx"));
+        if (std.mem.eql(u8, c.name, "token")) found_token = true;
+    }
+    try testing.expect(found_token);
+    const unit_funcs = [_]codegraph.FuncInput{
+        .{ .id = 0, .body = unit_body, .path = "src/lib.rs" },
+        .{ .id = 1, .body = "", .path = "src/lib.rs" },
+    };
+    const ctx_ids = [_]codegraph.NodeId{1};
+    var ctx_resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+    defer ctx_resolve.deinit();
+    try ctx_resolve.put("ctx", &ctx_ids);
+    var ctx_edges = try codegraph.buildEdgesScoped(testing.allocator, &unit_funcs, &ctx_resolve, &paths, &groups, false);
+    defer ctx_edges.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), ctx_edges.items.len);
+    var ctx_approx = try codegraph.buildEdgesApproximate(testing.allocator, &unit_funcs, &ctx_resolve, &groups, false);
+    defer ctx_approx.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), ctx_approx.items.len);
+
     const py = try codegraph.extractCalleesForPath(testing.allocator, "x = 'foo(bar)'\nreal()\n", "app.py");
     defer testing.allocator.free(py);
     try testing.expectEqual(@as(usize, 1), py.len);
