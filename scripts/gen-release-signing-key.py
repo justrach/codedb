@@ -16,29 +16,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--out-dir",
-        default="-",
-        help="Directory to write seed/public hex files, or - for stdout",
+        required=True,
+        help="Directory to write new seed/public hex files",
     )
     args = parser.parse_args()
     seed = os.urandom(32)
     public = publickey(seed)
-    if args.out_dir == "-":
-        sys.stdout.write(f"CODEDB_RELEASE_SIGNING_SEED={seed.hex()}\n")
-        sys.stdout.write(f"public_key_hex={public.hex()}\n")
-        sys.stdout.write(
-            "Store the seed as GitHub Actions secret CODEDB_RELEASE_SIGNING_SEED.\n"
-            "Replace src/release_sign.zig public_key_bytes and the copies in\n"
-            "install/install.sh, install/install.ps1, and npm/scripts/postinstall.js.\n"
-            "Never commit the seed.\n"
-        )
-        return 0
     out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     seed_path = out / "codedb-release-signing-seed.hex"
     pub_path = out / "codedb-release-signing-pub.hex"
-    seed_path.write_text(seed.hex() + "\n")
-    os.chmod(seed_path, 0o600)
-    pub_path.write_text(public.hex() + "\n")
+    if pub_path.exists():
+        parser.error(f"public key already exists at {pub_path}")
+    fd = os.open(seed_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as seed_file:
+        seed_file.write(seed.hex() + "\n")
+    with pub_path.open("x") as pub_file:
+        pub_file.write(public.hex() + "\n")
     sys.stdout.write(f"wrote {seed_path} (0600) and {pub_path}\n")
     return 0
 

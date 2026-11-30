@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Install pinned Zig
         shell: bash
@@ -192,35 +192,51 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
     steps:
+      # Only code from the workflow revision may run with the signing seed.
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ github.sha }}
+          path: signer
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          path: release
+          persist-credentials: false
 
       - uses: actions/download-artifact@v8
         with:
           path: dist
 
-      - name: Assemble and sign release assets
+      - name: Assemble release assets
+        id: assemble
         shell: bash
-        env:
-          CODEDB_RELEASE_SIGNING_SEED: ${{ secrets.CODEDB_RELEASE_SIGNING_SEED }}
         run: |
           set -euo pipefail
           mkdir -p assets
           find dist -type f -name 'codedb-*' -exec cp {} assets/ \;
-          if [[ -d install/hooks ]]; then
-            cp install/hooks/*.sh assets/ || true
-          fi
+          test ! -L release/install/hooks/codedb-block-legacy.sh
+          cp release/install/hooks/codedb-block-legacy.sh assets/
           (
             cd assets
             sha256sum codedb-* | sort > checksums.sha256
           )
-          expect_pub="$(python3 -c 'from pathlib import Path; t=Path("src/release_sign.zig").read_text(); import re; print(re.search(r"public_key_hex = \"([0-9a-f]+)\"", t).group(1))')"
-          python3 scripts/sign-release.py \
+          expect_pub="$(python3 -I -S -c 'from pathlib import Path; t=Path("release/src/release_sign.zig").read_text(); import re; print(re.search(r"public_key_hex = \"([0-9a-f]+)\"", t).group(1))')"
+          [[ "$expect_pub" =~ ^[0-9a-f]{64}$ ]]
+          echo "public_key=$expect_pub" >> "$GITHUB_OUTPUT"
+
+      - name: Sign release manifest
+        shell: bash
+        env:
+          CODEDB_RELEASE_SIGNING_SEED: ${{ secrets.CODEDB_RELEASE_SIGNING_SEED }}
+          RELEASE_PUBLIC_KEY: ${{ steps.assemble.outputs.public_key }}
+        run: |
+          set -euo pipefail
+          python3 -I -S signer/scripts/sign-release.py \
             --manifest assets/checksums.sha256 \
             --out assets/checksums.sha256.sig \
-            --expect-public "$expect_pub"
+            --expect-public "$RELEASE_PUBLIC_KEY"
 
       - name: Upload assets to GitHub Release
         shell: bash
@@ -229,6 +245,3 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "$RELEASE_TAG" assets/codedb-* assets/checksums.sha256 assets/checksums.sha256.sig --clobber --repo "$GITHUB_REPOSITORY"
-          if compgen -G "assets/*.sh" > /dev/null; then
-            gh release upload "$RELEASE_TAG" assets/*.sh --clobber --repo "$GITHUB_REPOSITORY"
-          fi

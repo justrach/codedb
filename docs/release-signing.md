@@ -9,14 +9,14 @@ Private keys are never committed.
 
 ## Keys
 
-The production public key is `src/release_sign.zig` (`public_key_hex`). The
-matching 32-byte seed lives only as GitHub Actions secret
+The production public key is `src/release_sign.zig` (`public_key_hex`). Provision the
+matching 32-byte seed as GitHub Actions secret
 `CODEDB_RELEASE_SIGNING_SEED` (64 hex characters).
 
 Generate a new key:
 
 ```bash
-python3 scripts/gen-release-signing-key.py
+python3 scripts/gen-release-signing-key.py --out-dir "$HOME/.codedb-release-keys"
 ```
 
 Then:
@@ -40,7 +40,7 @@ Then:
 python3 scripts/sign-release.py \
   --manifest assets/checksums.sha256 \
   --out assets/checksums.sha256.sig \
-  --expect-public "$(python3 -c 'from pathlib import Path; import re; t=Path("src/release_sign.zig").read_text(); print(re.search(r\"public_key_hex = \\\"([0-9a-f]+)\\\"\", t).group(1))')"
+  --expect-public "$(sed -n 's/^pub const public_key_hex = "\([0-9a-f]*\)";.*/\1/p' src/release_sign.zig)"
 ```
 
 The job fails closed if the secret is missing or does not match the compiled-in
@@ -56,7 +56,7 @@ Mach-O downloads instead.
 
 ```bash
 python3 scripts/ed25519_pure.py verify \
-  "$(grep public_key_hex src/release_sign.zig | cut -d'"' -f2)" \
+  "$(sed -n 's/^pub const public_key_hex = "\([0-9a-f]*\)";.*/\1/p' src/release_sign.zig)" \
   checksums.sha256 \
   checksums.sha256.sig
 ```
