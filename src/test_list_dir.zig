@@ -18,4 +18,8 @@ test "issue-780: gitignore: trailing /** must not ignore the directory itself, s
     try std.testing.expect(try gitignore.ignored(a, rules, "/work", "/work/dist/app.js", false));
     try std.testing.expect(!try gitignore.ignored(a, rules, "/work", "/work/dist", true));
     try std.testing.expect(!try gitignore.ignored(a, rules, "/work", "/work/dist/.gitkeep", false));
+
+    const mid = try gitignore.parse(a, "a/**/b\n", "/work");
+    try std.testing.expect(try gitignore.ignored(a, mid, "/work", "/work/a/b", false));
+    try std.testing.expect(try gitignore.ignored(a, mid, "/work", "/work/a/x/y/b", false));
 }
