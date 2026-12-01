@@ -1565,6 +1565,8 @@ test "issue-786: explore: Python def line_end stops at column-0 line inside trip
         .{ .path = "c.py", .name = "escaped", .end = 2, .src = "def escaped():\n    s = \"\"\"a\\\"\"\"b\"\"\"\nFLAG = 1\n" },
         .{ .path = "d.py", .name = "unclosed", .end = 3, .src = "def unclosed():\n    s = \"\"\"\n    text\ndef next_fn():\n    pass\n" },
         .{ .path = "e.py", .name = "eof_open", .end = 3, .src = "def eof_open():\n    s = \"\"\"\n    text\n" },
+        .{ .path = "f.py", .name = "sig_default", .end = 6, .src = "def sig_default(\n    s: str = \"\"\"first\nsecond\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+        .{ .path = "g.py", .name = "sig_swallow", .end = 6, .src = "def sig_swallow(\n    s: str = \"\"\"first\n    second\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
     };
     for (cases) |case| {
         try explorer.indexFile(case.path, case.src);

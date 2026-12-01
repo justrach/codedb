@@ -2492,7 +2492,13 @@ pub const Explorer = struct {
 
         var last_body_line = line_start;
         var quote: u8 = 0;
-        var ln = body_start;
+        var ln = line_start;
+        while (ln < body_start and ln <= total_lines) : (ln += 1) {
+            const lo = line_offsets[ln - 1];
+            const le = if (ln < total_lines) line_offsets[ln] else content.len;
+            quote = scanTripleQuote(content[lo..le], quote);
+        }
+        ln = body_start;
         while (ln <= total_lines) : (ln += 1) {
             const lo = line_offsets[ln - 1];
             const le = if (ln < total_lines) line_offsets[ln] else content.len;
