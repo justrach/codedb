@@ -2551,6 +2551,7 @@ pub const Explorer = struct {
         var prev_line_trimmed: []const u8 = "";
         var php_state: PhpParseState = .{};
         var in_py_docstring = false;
+        var py_triple: u8 = 0;
         var in_block_comment = false;
         var ocaml_comment_depth: u32 = 0;
         var in_go_import_block = false;
@@ -2561,23 +2562,12 @@ pub const Explorer = struct {
             var trimmed = std.mem.trim(u8, line, " \t");
 
             if (outline.language == .python) {
-                const has_dq = std.mem.indexOf(u8, trimmed, "\"\"\"");
-                const has_sq = std.mem.indexOf(u8, trimmed, "'''");
-                const has_triple = has_dq != null or has_sq != null;
-                if (in_py_docstring) {
-                    if (has_triple) in_py_docstring = false;
-                    continue;
-                }
-                if (has_triple) {
-                    // Check if triple quote appears twice (single-line docstring like """text""")
-                    const marker = if (has_dq != null) "\"\"\"" else "'''";
-                    const first_pos = if (has_dq) |p| p else has_sq.?;
-                    if (std.mem.indexOf(u8, trimmed[first_pos + 3 ..], marker) != null) {
-                        // Opens and closes on same line — skip as a single-line docstring
-                        continue;
-                    }
-                    in_py_docstring = true;
-                    continue;
+                const was_open = py_triple != 0;
+                const start = pythonTripleQuoteStart(trimmed, &py_triple);
+                if (was_open) continue;
+                if (start) |s| {
+                    trimmed = std.mem.trimEnd(u8, trimmed[0..s], " \t");
+                    if (trimmed.len == 0) continue;
                 }
             }
 
@@ -9656,6 +9646,35 @@ fn pathHasSegmentIgnoreCase(path: []const u8, segment: []const u8) bool {
 }
 fn startsWith(haystack: []const u8, needle: []const u8) bool {
     return std.mem.startsWith(u8, haystack, needle);
+}
+
+fn pythonTripleQuoteStart(line: []const u8, open: *u8) ?usize {
+    var first: ?usize = null;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+        if (open.* != 0 or quote != 0) {
+            if (c == '\\') {
+                i += 1;
+            } else if (open.* != 0 and c == open.* and triple) {
+                open.* = 0;
+                i += 2;
+            } else if (quote != 0 and c == quote) {
+                quote = 0;
+            }
+        } else if (c == '#') {
+            break;
+        } else if (c == '"' or c == '\'') {
+            if (triple) {
+                if (first == null) first = i;
+                open.* = c;
+                i += 2;
+            } else quote = c;
+        }
+    }
+    return first;
 }
 
 fn appendOutlineSymbol(
