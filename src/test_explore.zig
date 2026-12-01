@@ -3722,3 +3722,52 @@ test "disk-backed line ranges do not reuse offsets for changed content" {
     try testing.expect(try ex.appendLineRange("fallback.zig", 2, 3, "       ", testing.allocator, &changed));
     try testing.expectEqualStrings("           2 | bbbb\n           3 | c\n", changed.items);
 }
+
+test "issue-794: explore: Python def with a triple-quoted string on its own line is not indexed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("t.py",
+        \\def greet():  """Say hi."""
+    );
+
+    const results = try explorer.findAllSymbols("greet", alloc);
+    defer alloc.free(results);
+    try testing.expectEqual(@as(usize, 1), results.len);
+}
+
+test "issue-795: explore: triple quote inside an ordinary Python string hides later defs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("t.py",
+        \\FENCE = '"""'
+        \\
+        \\def after():
+        \\    return 1
+    );
+
+    const results = try explorer.findAllSymbols("after", alloc);
+    defer alloc.free(results);
+    try testing.expectEqual(@as(usize, 1), results.len);
+
+    try explorer.indexFile("u.py",
+        \\X = '''
+        \\a """ b
+        \\def hidden():
+        \\'''
+        \\def visible():
+        \\    return 1
+    );
+
+    const hidden = try explorer.findAllSymbols("hidden", alloc);
+    defer alloc.free(hidden);
+    try testing.expectEqual(@as(usize, 0), hidden.len);
+    const visible = try explorer.findAllSymbols("visible", alloc);
+    defer alloc.free(visible);
+    try testing.expectEqual(@as(usize, 1), visible.len);
+}
