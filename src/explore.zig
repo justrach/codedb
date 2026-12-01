@@ -2491,12 +2491,22 @@ pub const Explorer = struct {
         }
 
         var last_body_line = line_start;
+        var quote: u8 = 0;
         var ln = body_start;
         while (ln <= total_lines) : (ln += 1) {
             const lo = line_offsets[ln - 1];
             const le = if (ln < total_lines) line_offsets[ln] else content.len;
             const line = content[lo..le];
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
+
+            if (quote != 0) {
+                if (lo == content.len) break;
+                if (countIndent(content, lo) <= sig_indent and (std.mem.startsWith(u8, trimmed, "def ") or std.mem.startsWith(u8, trimmed, "class ") or
+                    std.mem.startsWith(u8, trimmed, "async def ") or std.mem.startsWith(u8, trimmed, "@"))) break;
+                last_body_line = ln;
+                quote = scanTripleQuote(line, quote);
+                continue;
+            }
 
             // Blank lines and comments don't end the body
             if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")) {
@@ -2506,9 +2516,38 @@ pub const Explorer = struct {
             const indent = countIndent(content, lo);
             if (indent <= sig_indent) break;
             last_body_line = ln;
+            quote = scanTripleQuote(line, 0);
         }
 
         return if (last_body_line > line_start) last_body_line else line_start;
+    }
+
+    fn scanTripleQuote(line: []const u8, start: u8) u8 {
+        var quote = start;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+            if (c == '\\') {
+                i += 1;
+            } else if (quote != 0) {
+                if (c == quote and triple) {
+                    quote = 0;
+                    i += 2;
+                }
+            } else if (c == '#') {
+                break;
+            } else if ((c == '"' or c == '\'') and triple) {
+                quote = c;
+                i += 2;
+            } else if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < line.len and line[i] != c and line[i] != '\n') : (i += 1) {
+                    if (line[i] == '\\') i += 1;
+                }
+            }
+        }
+        return quote;
     }
 
     fn findRubyEnd(content: []const u8, line_offsets: []const usize, line_start: u32, total_lines: u32) u32 {
