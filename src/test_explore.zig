@@ -1552,6 +1552,31 @@ test "issue-224: Python def line_end covers full body" {
     try testing.expectEqual(@as(u32, 3), sym.line_end);
 }
 
+test "issue-786: explore: Python def line_end stops at column-0 line inside triple-quoted string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    const cases = [_]struct { path: []const u8, src: []const u8, name: []const u8, end: u32 }{
+        .{ .path = "a.py", .name = "build_query", .end = 6, .src = "def build_query(table):\n    sql = \"\"\"\nSELECT *\nFROM t\n\"\"\"\n    return sql.format(table)\n\ndef other():\n    pass\n" },
+        .{ .path = "b.py", .name = "quoted", .end = 3, .src = "def quoted():\n    x = \"'''\"  # \"\"\"\n    return x\nFLAG = 1\n" },
+        .{ .path = "c.py", .name = "escaped", .end = 2, .src = "def escaped():\n    s = \"\"\"a\\\"\"\"b\"\"\"\nFLAG = 1\n" },
+        .{ .path = "d.py", .name = "unclosed", .end = 3, .src = "def unclosed():\n    s = \"\"\"\n    text\ndef next_fn():\n    pass\n" },
+        .{ .path = "e.py", .name = "eof_open", .end = 3, .src = "def eof_open():\n    s = \"\"\"\n    text\n" },
+        .{ .path = "f.py", .name = "sig_default", .end = 6, .src = "def sig_default(\n    s: str = \"\"\"first\nsecond\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+        .{ .path = "g.py", .name = "sig_swallow", .end = 6, .src = "def sig_swallow(\n    s: str = \"\"\"first\n    second\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+    };
+    for (cases) |case| {
+        try explorer.indexFile(case.path, case.src);
+        const results = try explorer.findAllSymbols(case.name, alloc);
+        defer alloc.free(results);
+        try testing.expect(results.len == 1);
+        try testing.expectEqual(case.end, results[0].symbol.line_end);
+    }
+}
+
 test "issue-108: detectLanguage handles .tf and .tfvars" {
     try testing.expectEqual(Language.hcl, explore.detectLanguage("main.tf"));
     try testing.expectEqual(Language.hcl, explore.detectLanguage("prod.tfvars"));
