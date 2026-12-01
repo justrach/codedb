@@ -2552,6 +2552,7 @@ pub const Explorer = struct {
         var php_state: PhpParseState = .{};
         var in_py_docstring = false;
         var py_triple: u8 = 0;
+        var py_quote: u8 = 0;
         var in_block_comment = false;
         var ocaml_comment_depth: u32 = 0;
         var in_go_import_block = false;
@@ -2562,8 +2563,8 @@ pub const Explorer = struct {
             var trimmed = std.mem.trim(u8, line, " \t");
 
             if (outline.language == .python) {
-                const was_open = py_triple != 0;
-                const start = pythonTripleQuoteStart(trimmed, &py_triple);
+                const was_open = py_triple != 0 or py_quote != 0;
+                const start = pythonTripleQuoteStart(trimmed, &py_triple, &py_quote);
                 if (was_open) continue;
                 if (start) |s| {
                     trimmed = std.mem.trimEnd(u8, trimmed[0..s], " \t");
@@ -9648,15 +9649,18 @@ fn startsWith(haystack: []const u8, needle: []const u8) bool {
     return std.mem.startsWith(u8, haystack, needle);
 }
 
-fn pythonTripleQuoteStart(line: []const u8, open: *u8) ?usize {
+fn pythonTripleQuoteStart(raw: []const u8, open: *u8, carry: *u8) ?usize {
+    const line = std.mem.trimEnd(u8, raw, "\r");
     var first: ?usize = null;
-    var quote: u8 = 0;
+    var quote: u8 = carry.*;
+    carry.* = 0;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         const c = line[i];
         const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
         if (open.* != 0 or quote != 0) {
             if (c == '\\') {
+                if (quote != 0 and i + 1 == line.len) carry.* = quote;
                 i += 1;
             } else if (open.* != 0 and c == open.* and triple) {
                 open.* = 0;

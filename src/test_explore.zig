@@ -3770,4 +3770,15 @@ test "issue-795: explore: triple quote inside an ordinary Python string hides la
     const visible = try explorer.findAllSymbols("visible", alloc);
     defer alloc.free(visible);
     try testing.expectEqual(@as(usize, 1), visible.len);
+
+    try explorer.indexFile("v.py",
+        \\text = "prefix \
+        \\it's '''quoted'''"
+        \\def continued():
+        \\    pass
+    );
+
+    const continued = try explorer.findAllSymbols("continued", alloc);
+    defer alloc.free(continued);
+    try testing.expectEqual(@as(usize, 1), continued.len);
 }
