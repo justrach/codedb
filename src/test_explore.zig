@@ -3782,3 +3782,76 @@ test "issue-795: explore: triple quote inside an ordinary Python string hides la
     defer alloc.free(continued);
     try testing.expectEqual(@as(usize, 1), continued.len);
 }
+
+test "issue-795: explore: quotes inside Python f-string replacement fields do not open docstrings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("a.py",
+        \\text = f"{"""hello"""}"
+        \\def visible_a():
+        \\    pass
+    );
+    try explorer.indexFile("b.py",
+        \\text = f"{'"""'}"
+        \\def visible_b():
+        \\    pass
+    );
+    try explorer.indexFile("c.py",
+        \\text = Rf"{f'{"""x"""}'}"
+        \\def visible_c():
+        \\    pass
+    );
+    try explorer.indexFile("d.py",
+        \\text = f"{{"""
+        \\def visible_d():
+        \\    pass
+    );
+    try explorer.indexFile("e.py",
+        \\text = f"""{{
+        \\def hidden_e():
+        \\"""
+        \\def visible_e():
+        \\    pass
+    );
+    try explorer.indexFile("f.py",
+        \\text = f"{x:'>10}"
+        \\def visible_f():
+        \\    pass
+    );
+
+    const names = [_][]const u8{ "visible_a", "visible_b", "visible_c", "visible_d", "visible_e", "visible_f" };
+    for (names) |name| {
+        const found = try explorer.findAllSymbols(name, alloc);
+        defer alloc.free(found);
+        try testing.expectEqual(@as(usize, 1), found.len);
+    }
+    const hidden = try explorer.findAllSymbols("hidden_e", alloc);
+    defer alloc.free(hidden);
+    try testing.expectEqual(@as(usize, 0), hidden.len);
+}
+
+test "issue-795: explore: hostile nested Python f-string fields terminate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    var nested: std.ArrayList(u8) = .empty;
+    try nested.appendSlice(alloc, "x = ");
+    for (0..200) |_| try nested.appendSlice(alloc, "f\"{");
+    try nested.appendSlice(alloc, "\ndef after():\n    pass\n");
+    try explorer.indexFile("h.py", nested.items);
+
+    var braces: std.ArrayList(u8) = .empty;
+    try braces.appendSlice(alloc, "x = f\"");
+    for (0..5000) |_| try braces.append(alloc, '{');
+    try braces.appendSlice(alloc, "\ndef later():\n    pass\n");
+    try explorer.indexFile("i.py", braces.items);
+
+    const after = try explorer.findAllSymbols("later", alloc);
+    defer alloc.free(after);
+    try testing.expectEqual(@as(usize, 1), after.len);
+}
