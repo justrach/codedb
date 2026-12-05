@@ -2551,6 +2551,8 @@ pub const Explorer = struct {
         var prev_line_trimmed: []const u8 = "";
         var php_state: PhpParseState = .{};
         var in_py_docstring = false;
+        var py_triple: u8 = 0;
+        var py_quote: u8 = 0;
         var in_block_comment = false;
         var ocaml_comment_depth: u32 = 0;
         var in_go_import_block = false;
@@ -2561,23 +2563,12 @@ pub const Explorer = struct {
             var trimmed = std.mem.trim(u8, line, " \t");
 
             if (outline.language == .python) {
-                const has_dq = std.mem.indexOf(u8, trimmed, "\"\"\"");
-                const has_sq = std.mem.indexOf(u8, trimmed, "'''");
-                const has_triple = has_dq != null or has_sq != null;
-                if (in_py_docstring) {
-                    if (has_triple) in_py_docstring = false;
-                    continue;
-                }
-                if (has_triple) {
-                    // Check if triple quote appears twice (single-line docstring like """text""")
-                    const marker = if (has_dq != null) "\"\"\"" else "'''";
-                    const first_pos = if (has_dq) |p| p else has_sq.?;
-                    if (std.mem.indexOf(u8, trimmed[first_pos + 3 ..], marker) != null) {
-                        // Opens and closes on same line — skip as a single-line docstring
-                        continue;
-                    }
-                    in_py_docstring = true;
-                    continue;
+                const was_open = py_triple != 0 or py_quote != 0;
+                const start = pythonTripleQuoteStart(trimmed, &py_triple, &py_quote);
+                if (was_open) continue;
+                if (start) |s| {
+                    trimmed = std.mem.trimEnd(u8, trimmed[0..s], " \t");
+                    if (trimmed.len == 0) continue;
                 }
             }
 
@@ -9656,6 +9647,144 @@ fn pathHasSegmentIgnoreCase(path: []const u8, segment: []const u8) bool {
 }
 fn startsWith(haystack: []const u8, needle: []const u8) bool {
     return std.mem.startsWith(u8, haystack, needle);
+}
+
+const py_f_flag: u8 = 0x80;
+const py_raw_flag: u8 = 0x40;
+const py_field_depth_max: u8 = 8;
+
+fn pythonStringFlags(line: []const u8, quote_at: usize) u8 {
+    var i = quote_at;
+    var seen_f = false;
+    var seen_r = false;
+    var n: usize = 0;
+    while (i > 0 and n < 3) {
+        const p = line[i - 1];
+        switch (p) {
+            'f', 'F' => seen_f = true,
+            'r', 'R' => seen_r = true,
+            'b', 'B', 'u', 'U' => {},
+            else => break,
+        }
+        i -= 1;
+        n += 1;
+    }
+    if (i > 0 and (std.ascii.isAlphanumeric(line[i - 1]) or line[i - 1] == '_')) return 0;
+    if (!seen_f) return 0;
+    return py_f_flag | (if (seen_r) py_raw_flag else 0);
+}
+
+fn pythonStringEnd(line: []const u8, from: usize, delim: u8, triple: bool, flags: u8, depth: u8, cont: *bool) ?usize {
+    const is_f = flags & py_f_flag != 0;
+    const raw_f = is_f and flags & py_raw_flag != 0;
+    var i = from;
+    while (i < line.len) {
+        const c = line[i];
+        if (c == '\\' and raw_f and i + 1 < line.len and line[i + 1] == '{') {
+            i += 1;
+        } else if (c == '\\') {
+            if (i + 1 >= line.len) {
+                cont.* = true;
+                return null;
+            }
+            i += 2;
+        } else if (is_f and c == '{' and depth < py_field_depth_max) {
+            if (i + 1 < line.len and line[i + 1] == '{') {
+                i += 2;
+            } else {
+                i = pythonFieldEnd(line, i + 1, depth + 1);
+            }
+        } else if (c == delim) {
+            if (!triple) return i + 1;
+            if (i + 2 < line.len and line[i + 1] == c and line[i + 2] == c) return i + 3;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return null;
+}
+
+fn pythonFieldEnd(line: []const u8, from: usize, depth: u8) usize {
+    var i = from;
+    var braces: usize = 1;
+    var parens: usize = 0;
+    var in_spec = false;
+    var cont = false;
+    while (i < line.len) {
+        const c = line[i];
+        if (in_spec) {
+            if (c == '{' and depth < py_field_depth_max) {
+                i = pythonFieldEnd(line, i + 1, depth + 1);
+            } else if (c == '}') {
+                return i + 1;
+            } else {
+                i += 1;
+            }
+        } else if (c == '"' or c == '\'') {
+            const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+            const flags = pythonStringFlags(line, i);
+            i = pythonStringEnd(line, if (triple) i + 3 else i + 1, c, triple, flags, depth, &cont) orelse return line.len;
+        } else if (c == '{') {
+            braces += 1;
+            i += 1;
+        } else if (c == '}') {
+            braces -= 1;
+            i += 1;
+            if (braces == 0) return i;
+        } else if (c == '(' or c == '[') {
+            parens += 1;
+            i += 1;
+        } else if (c == ')' or c == ']') {
+            if (parens > 0) parens -= 1;
+            i += 1;
+        } else if (c == ':' and parens == 0 and braces == 1) {
+            in_spec = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return line.len;
+}
+
+fn pythonTripleQuoteStart(raw: []const u8, open: *u8, carry: *u8) ?usize {
+    const line = std.mem.trimEnd(u8, raw, "\r");
+    var first: ?usize = null;
+    var i: usize = 0;
+    var cont = false;
+    const was_quote = carry.*;
+    carry.* = 0;
+    if (open.* != 0) {
+        const delim = open.* & 0x3f;
+        const end = pythonStringEnd(line, 0, delim, true, open.* & (py_f_flag | py_raw_flag), 0, &cont) orelse return null;
+        open.* = 0;
+        i = end;
+    } else if (was_quote != 0) {
+        const delim = was_quote & 0x3f;
+        const end = pythonStringEnd(line, 0, delim, false, was_quote & (py_f_flag | py_raw_flag), 0, &cont) orelse {
+            if (cont) carry.* = was_quote;
+            return null;
+        };
+        i = end;
+    }
+    while (i < line.len) {
+        const c = line[i];
+        if (c == '#') break;
+        if (c != '"' and c != '\'') {
+            i += 1;
+            continue;
+        }
+        const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+        const flag = pythonStringFlags(line, i);
+        if (triple and first == null) first = i;
+        cont = false;
+        i = pythonStringEnd(line, if (triple) i + 3 else i + 1, c, triple, flag, 0, &cont) orelse {
+            if (triple) open.* = c | flag else if (cont) carry.* = c | flag;
+            break;
+        };
+    }
+    return first;
 }
 
 fn appendOutlineSymbol(
