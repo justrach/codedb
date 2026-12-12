@@ -273,6 +273,7 @@ fn warmupThreadMain(ctx: *WarmupCtx) void {
         ctx.explorer.rebuildWordIndex() catch {};
         if (ctx.explorer.wordIndexIsComplete()) {
             persistWordIndexToDisk(ctx.io, ctx.explorer, ctx.data_dir, git_head);
+            @import("cache_budget.zig").enforce(ctx.io, std.hash.Wyhash.hash(0, ctx.abs_root), allocator);
         }
     }
     if (ctx.shutdown.load(.acquire)) return;
@@ -397,19 +398,10 @@ pub fn persistWordIndexFromSource(
     git_head: ?[40]u8,
     allocator: std.mem.Allocator,
 ) !void {
-    var paths: std.ArrayList([]const u8) = .empty;
-    defer paths.deinit(allocator);
-
-    {
-        explorer.mu.lockShared();
-        defer explorer.mu.unlockShared();
-        try paths.ensureTotalCapacity(allocator, explorer.outlines.count());
-        var path_iter = explorer.outlines.keyIterator();
-        while (path_iter.next()) |path_ptr| {
-            paths.appendAssumeCapacity(path_ptr.*);
-        }
-    }
-
+    // Callers use a private scan. Keep borrowed paths and bytes valid throughout
+    // indexing, without collecting a second list of all source paths.
+    explorer.mu.lockShared();
+    defer explorer.mu.unlockShared();
     const root_dir = explorer.root_dir orelse return error.RootNotConfigured;
     const canonical_root = explorer.root_path orelse return error.RootNotConfigured;
     if (!project_file.rootMatchesPath(io, root_dir, root_path)) return error.InvalidProjectRoot;
@@ -418,14 +410,22 @@ pub fn persistWordIndexFromSource(
     defer word_index.deinit();
     word_index.skip_file_words = true;
 
-    for (paths.items) |path| {
-        const content = project_file.readAllocNoFollowAtRoot(io, root_dir, canonical_root, path, allocator, .limited(64 * 1024 * 1024)) catch continue;
-        errdefer allocator.free(content);
-        try word_index.indexFile(path, content);
-        allocator.free(content);
+    var paths = explorer.outlines.keyIterator();
+    while (paths.next()) |key| {
+        const path = key.*;
+        if (explorer.cachedContentLocked(path)) |content| {
+            // As in writeSnapshot, check that a cached source hasn't become
+            // an unsafe alias. Only cache misses require reading bytes again.
+            _ = project_file.statNoFollowAtRoot(io, root_dir, canonical_root, path) catch continue;
+            try word_index.indexFile(path, content);
+        } else {
+            const content = project_file.readAllocNoFollowAtRoot(io, root_dir, canonical_root, path, allocator, .limited(64 * 1024 * 1024)) catch continue;
+            defer allocator.free(content);
+            try word_index.indexFile(path, content);
+        }
     }
 
-    if (word_index.id_to_path.items.len == 0 and paths.items.len != 0) return error.NoWordIndexData;
+    if (word_index.id_to_path.items.len == 0 and explorer.outlines.count() != 0) return error.NoWordIndexData;
     try word_index.writeToDisk(io, data_dir, git_head);
 }
 
@@ -516,6 +516,7 @@ pub fn coldLoadOrScan(
             if (!std.mem.eql(u8, cmd, "cli-daemon") and !explorer.wordIndexIsComplete()) {
                 explorer.rebuildWordIndex() catch {};
                 persistWordIndexToDisk(io, explorer, data_dir, git_head);
+                @import("cache_budget.zig").enforce(io, std.hash.Wyhash.hash(0, abs_root), allocator);
             }
         }
         if (cio.posixGetenv("CODEDB_QUIET") == null) {
@@ -689,7 +690,9 @@ pub fn coldLoadOrScan(
                 if (index_profile) profile_snapshot_ns = cio.nanoTimestamp() - t_snapshot;
             }
         }
-        if (release_contents_after_cache) {
+        // The one-shot snapshot commands serialize in their caller. Dropping
+        // the cache here would force writeSnapshot to reread every source.
+        if (release_contents_after_cache and !commandRebuildsIndex(cmd) and !std.mem.eql(u8, cmd, "snapshot")) {
             explorer.releaseContents();
         }
         if (index_profile) {

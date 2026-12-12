@@ -316,7 +316,9 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
     const mcp_deferred_root = mcpRootIsImplicitCwd(cmd, root, root_is_explicit);
     // list_dir is a live walk — it does not index, so the temp-root footgun
     // guard (meant to stop junk scans of /tmp) must not refuse it.
-    if (!mcp_deferred_root and !std.mem.eql(u8, cmd, "list_dir") and !root_policy.isIndexableRoot(abs_root)) {
+    // `read` uses setRoot's handle-based admission directly, even in a
+    // temporary checkout. Do not open or create an index to check the root.
+    if (!mcp_deferred_root and !std.mem.eql(u8, cmd, "list_dir") and !std.mem.eql(u8, cmd, "read") and !root_policy.isIndexableRoot(abs_root)) {
         // Load-only exception: the footgun guard exists to prevent *indexing*
         // junk roots, but reading an already-built index is harmless. Bench/CI
         // harnesses pre-index /tmp clones with CODEDB_ALLOW_TEMP=1 and then
@@ -398,6 +400,17 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
         out.exitWithFlush(0);
     }
 
+    // A live file read needs only the pinned root, not a repository scan,
+    // snapshot, data log or daemon. Keep the query path's access checks.
+    if (std.mem.eql(u8, cmd, "read")) {
+        var reader = Explorer.init(allocator, 1);
+        defer reader.deinit();
+        try reader.setRoot(io, abs_root);
+        var empty_store = Store.init(allocator);
+        defer empty_store.deinit();
+        out.exitWithFlush(runQuery(io, allocator, &reader, &empty_store, abs_root, cmd, args, cmd_args_start, &out, s));
+    }
+
     // Thin-client fast path: if a warm daemon (codedb <root> serve / mcp) is
     // already listening for this project, proxy read-only query commands to it
     // and skip the per-invocation snapshot reload entirely. Falls through to
@@ -462,8 +475,11 @@ fn mainImpl(argv: []const [*:0]const u8) !void {
     defer if (rerank_trace_path) |p| allocator.free(p);
     if (rerank_trace_path) |p| explorer.rerank_trace_path = p;
 
-    if (!mcp_deferred_root) try explorer.setRoot(io, abs_root);
     defer explorer.deinit();
+    if (!mcp_deferred_root) {
+        try explorer.setRoot(io, abs_root);
+        explorer.pinProjectCache();
+    }
 
     // Per-project frequency table for sparse n-gram boundary selection.
     // Loaded from disk (if present) before the initial scan so pairWeight

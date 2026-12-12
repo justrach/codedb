@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.5867 - 2026-12-12
+
+- Read a live file from the CLI without scanning the repository, loading an index or launching a daemon. Finite line ranges stop at the last needed block.
+- Bound pending parallel indexing work, reuse cached source bytes, and release unused snapshot mappings and rejected indexes.
+- Limit new MCP query logs to 256 KiB and apply a configurable 2 GiB soft budget to rebuildable central indexes. Active projects, checkout snapshots and semantic indexes are protected.
+
 ## 0.2.5866 - 2026-11-30
 
 - Skip dependency caches marked with a valid `CACHEDIR.TAG`, including custom Cargo registries. Indexing, watcher updates and snapshot restore honor the marker. Search rejects stale sidecars containing excluded paths.

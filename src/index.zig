@@ -730,7 +730,9 @@ pub const WordIndex = struct {
         const final_path = try std.fmt.allocPrint(self.allocator, "{s}/word.index", .{dir_path});
         defer self.allocator.free(final_path);
 
-        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        const cwd = std.Io.Dir.cwd();
+        const file = try cwd.createFile(io, tmp_path, .{ .exclusive = true });
+        errdefer cwd.deleteFile(io, tmp_path) catch {};
         defer file.close(io);
 
         var file_buf: [256 * 1024]u8 = undefined;
@@ -811,25 +813,29 @@ pub const WordIndex = struct {
 
         try writer.interface.flush();
 
-        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), final_path, io);
+        try cwd.rename(tmp_path, cwd, final_path, io);
     }
 
     pub fn readFromDisk(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) ?WordIndex {
         return readFromDiskInner(io, dir_path, allocator) catch null;
     }
 
-    fn readFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !?WordIndex {
+    // Invalid files must unwind via errors: a successful null return bypasses
+    // errdefer and leaks partially loaded paths, postings or file mappings.
+    fn readFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !WordIndex {
         const index_path = try std.fmt.allocPrint(allocator, "{s}/word.index", .{dir_path});
         defer allocator.free(index_path);
 
-        const data = std.Io.Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(512 * 1024 * 1024)) catch return null;
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, index_path, allocator, .limited(512 * 1024 * 1024));
         defer allocator.free(data);
 
-        if (data.len < 51) return null;
-        if (!std.mem.eql(u8, data[0..4], &DISK_MAGIC)) return null;
+        if (data.len < 51) return error.InvalidData;
+        if (!std.mem.eql(u8, data[0..4], &DISK_MAGIC)) return error.InvalidData;
         const version = std.mem.readInt(u16, data[4..6], .little);
-        if (version != DISK_FORMAT_VERSION) return null;
+        if (version != DISK_FORMAT_VERSION) return error.InvalidData;
         const file_count = std.mem.readInt(u32, data[6..10], .little);
+        // A non-empty path needs a length, at least one byte and a doc length.
+        if (file_count > (data.len - 51) / 7) return error.InvalidData;
 
         var file_paths = try allocator.alloc([]u8, file_count);
         defer allocator.free(file_paths);
@@ -845,18 +851,19 @@ pub const WordIndex = struct {
 
         var pos: usize = 51;
         for (0..file_count) |i| {
-            if (pos + 2 > data.len) return null;
+            if (pos + 2 > data.len) return error.InvalidData;
             const path_len = std.mem.readInt(u16, data[pos..][0..2], .little);
             pos += 2;
-            if (path_len == 0 or pos + path_len > data.len) return null;
+            if (path_len == 0 or pos + path_len > data.len) return error.InvalidData;
             file_paths[i] = try allocator.dupe(u8, data[pos .. pos + path_len]);
             pos += path_len;
             parsed_files += 1;
         }
 
-        if (pos + 4 > data.len) return null;
+        if (pos + 4 > data.len) return error.InvalidData;
         const word_count = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
+        if (word_count > (data.len - pos) / 7) return error.InvalidData;
 
         var result = WordIndex.init(allocator);
         errdefer result.deinit();
@@ -868,27 +875,28 @@ pub const WordIndex = struct {
         try result.doc_lengths.ensureTotalCapacity(file_count);
 
         for (0..word_count) |_| {
-            if (pos + 2 > data.len) return null;
+            if (pos + 2 > data.len) return error.InvalidData;
             const word_len = std.mem.readInt(u16, data[pos..][0..2], .little);
             pos += 2;
-            if (word_len == 0 or pos + word_len > data.len) return null;
+            if (word_len == 0 or pos + word_len > data.len) return error.InvalidData;
             const word = try allocator.dupe(u8, data[pos .. pos + word_len]);
             pos += word_len;
             errdefer allocator.free(word);
 
-            if (pos + 4 > data.len) return null;
+            if (pos + 4 > data.len) return error.InvalidData;
             const hit_count = std.mem.readInt(u32, data[pos..][0..4], .little);
             pos += 4;
 
             var hits: std.ArrayList(WordHit) = .empty;
             errdefer hits.deinit(allocator);
+            if (hit_count > (data.len - pos) / @sizeOf(WordHit)) return error.InvalidData;
             try hits.ensureTotalCapacity(allocator, hit_count);
 
             for (0..hit_count) |_| {
-                if (pos + 8 > data.len) return null;
+                if (pos + 8 > data.len) return error.InvalidData;
                 const file_id = std.mem.readInt(u32, data[pos..][0..4], .little);
                 pos += 4;
-                if (file_id >= file_count) return null;
+                if (file_id >= file_count) return error.InvalidData;
                 const line_num = std.mem.readInt(u32, data[pos..][0..4], .little);
                 pos += 4;
                 hits.appendAssumeCapacity(.{ .doc_id = file_id, .line_num = line_num });
@@ -901,11 +909,11 @@ pub const WordIndex = struct {
         }
 
         // v3 trailer: per-doc length table.
-        if (pos + 4 > data.len) return null;
+        if (pos + 4 > data.len) return error.InvalidData;
         const dl_count = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
-        if (dl_count != file_count) return null;
-        if (pos + dl_count * 4 + 8 > data.len) return null;
+        if (dl_count != file_count) return error.InvalidData;
+        if (pos + @as(usize, dl_count) * 4 + 8 > data.len) return error.InvalidData;
         var dl_values = try allocator.alloc(u32, dl_count);
         defer allocator.free(dl_values);
         for (0..dl_count) |i| {
@@ -915,7 +923,7 @@ pub const WordIndex = struct {
         const total_tokens_loaded = std.mem.readInt(u64, data[pos..][0..8], .little);
         pos += 8;
 
-        if (pos != data.len) return null;
+        if (pos != data.len) return error.InvalidData;
 
         // Populate path_to_id and id_to_path from file_paths
         try result.id_to_path.ensureTotalCapacity(allocator, file_count);
@@ -948,25 +956,27 @@ pub const WordIndex = struct {
     /// Explicit binary-search control for paired resource/correctness checks.
     /// Failure to allocate the accelerator never drops words or postings.
     pub fn mmapFromDiskWithDictionary(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator, enabled: bool) ?WordIndex {
-        var result = (mmapFromDiskInner(io, dir_path, allocator) catch return null) orelse return null;
+        var result = mmapFromDiskInner(io, dir_path, allocator) catch return null;
         if (enabled) result.enableBBDictionary() catch {};
         return result;
     }
 
-    fn mmapFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !?WordIndex {
+    fn mmapFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !WordIndex {
         const index_path = try std.fmt.allocPrint(allocator, "{s}/word.index", .{dir_path});
         defer allocator.free(index_path);
 
-        const file = std.Io.Dir.cwd().openFile(io, index_path, .{}) catch return null;
+        const file = try std.Io.Dir.cwd().openFile(io, index_path, .{});
         defer file.close(io);
-        const size = file.length(io) catch return null;
-        if (size < 51) return null;
-        const data = cio.mmapReadonly(file.handle, size) catch return null;
+        const size = try file.length(io);
+        if (size < 51 or size > std.math.maxInt(u32)) return error.InvalidData;
+        const data = try cio.mmapReadonly(file.handle, size);
         errdefer cio.munmap(data);
 
-        if (!std.mem.eql(u8, data[0..4], &DISK_MAGIC)) return null;
-        if (std.mem.readInt(u16, data[4..6], .little) != DISK_FORMAT_VERSION) return null;
+        if (!std.mem.eql(u8, data[0..4], &DISK_MAGIC)) return error.InvalidData;
+        if (std.mem.readInt(u16, data[4..6], .little) != DISK_FORMAT_VERSION) return error.InvalidData;
         const file_count = std.mem.readInt(u32, data[6..10], .little);
+        // A non-empty path needs a length, at least one byte and a doc length.
+        if (file_count > (data.len - 51) / 7) return error.InvalidData;
 
         var result = WordIndex.init(allocator);
         result.owns_id_paths = true;
@@ -978,35 +988,38 @@ pub const WordIndex = struct {
         try result.id_to_path.ensureTotalCapacity(allocator, file_count);
         var pos: usize = 51;
         for (0..file_count) |_| {
-            if (pos + 2 > data.len) return null;
+            if (pos + 2 > data.len) return error.InvalidData;
             const plen = std.mem.readInt(u16, data[pos..][0..2], .little);
             pos += 2;
-            if (plen == 0 or pos + plen > data.len) return null;
+            if (plen == 0 or pos + plen > data.len) return error.InvalidData;
             const path = try allocator.dupe(u8, data[pos .. pos + plen]);
             result.id_to_path.appendAssumeCapacity(path);
             pos += plen;
         }
 
-        if (pos + 4 > data.len) return null;
+        if (pos + 4 > data.len) return error.InvalidData;
         const word_count = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
+        if (word_count > (data.len - pos) / 7) return error.InvalidData;
         const word_dir = try allocator.alloc(u32, word_count);
         errdefer allocator.free(word_dir);
         for (0..word_count) |i| {
-            if (pos + 2 > data.len) return null;
+            if (pos + 2 > data.len) return error.InvalidData;
             word_dir[i] = @intCast(pos);
             const wlen = std.mem.readInt(u16, data[pos..][0..2], .little);
-            pos += 2 + wlen;
-            if (pos + 4 > data.len) return null;
+            if (wlen == 0) return error.InvalidData;
+            pos += 2 + @as(usize, wlen);
+            if (pos + 4 > data.len) return error.InvalidData;
             const hit_count = std.mem.readInt(u32, data[pos..][0..4], .little);
-            pos += 4 + @as(usize, hit_count) * @sizeOf(WordHit);
-            if (pos > data.len) return null;
+            pos += 4;
+            if (hit_count > (data.len - pos) / @sizeOf(WordHit)) return error.InvalidData;
+            pos += @as(usize, hit_count) * @sizeOf(WordHit);
         }
 
-        if (pos + 4 > data.len) return null;
+        if (pos + 4 > data.len) return error.InvalidData;
         const dl_count = std.mem.readInt(u32, data[pos..][0..4], .little);
         pos += 4;
-        if (dl_count != file_count or pos + @as(usize, dl_count) * 4 + 8 > data.len) return null;
+        if (dl_count != file_count or pos + @as(usize, dl_count) * 4 + 8 > data.len) return error.InvalidData;
         for (0..dl_count) |i| {
             const len = std.mem.readInt(u32, data[pos..][0..4], .little);
             pos += 4;
@@ -1014,7 +1027,7 @@ pub const WordIndex = struct {
         }
         result.total_tokens = std.mem.readInt(u64, data[pos..][0..8], .little);
         pos += 8;
-        if (pos != data.len) return null;
+        if (pos != data.len) return error.InvalidData;
 
         // Hand off: switch to zero-copy mode. result.deinit now takes the mmap path.
         result.mmap_data = data;
@@ -1836,10 +1849,20 @@ pub const TrigramIndex = struct {
         const lookup_final = try std.fmt.allocPrint(self.allocator, "{s}/trigram.lookup", .{dir_path});
         defer self.allocator.free(lookup_final);
 
+        // Own each temporary only from successful exclusive creation until its rename.
+        const cwd = std.Io.Dir.cwd();
+        var owns_postings_tmp = false;
+        var owns_lookup_tmp = false;
+        errdefer {
+            if (owns_postings_tmp) cwd.deleteFile(io, postings_tmp) catch {};
+            if (owns_lookup_tmp) cwd.deleteFile(io, lookup_tmp) catch {};
+        }
         {
-            const postings_file = try std.Io.Dir.cwd().createFile(io, postings_tmp, .{});
+            const postings_file = try cwd.createFile(io, postings_tmp, .{ .exclusive = true });
+            owns_postings_tmp = true;
             defer postings_file.close(io);
-            const lookup_file = try std.Io.Dir.cwd().createFile(io, lookup_tmp, .{});
+            const lookup_file = try cwd.createFile(io, lookup_tmp, .{ .exclusive = true });
+            owns_lookup_tmp = true;
             defer lookup_file.close(io);
 
             var pw_buf: [256 * 1024]u8 = undefined;
@@ -1936,8 +1959,10 @@ pub const TrigramIndex = struct {
             try pw.interface.flush();
             try lw.interface.flush();
         }
-        try std.Io.Dir.cwd().rename(postings_tmp, std.Io.Dir.cwd(), postings_final, io);
-        try std.Io.Dir.cwd().rename(lookup_tmp, std.Io.Dir.cwd(), lookup_final, io);
+        try cwd.rename(postings_tmp, cwd, postings_final, io);
+        owns_postings_tmp = false;
+        try cwd.rename(lookup_tmp, cwd, lookup_final, io);
+        owns_lookup_tmp = false;
     }
 
     /// Load index from disk files into a fresh TrigramIndex.
@@ -1963,11 +1988,6 @@ pub const TrigramIndex = struct {
         if (!std.mem.eql(u8, postings_data[0..4], &POSTINGS_MAGIC)) return null;
         const post_version = std.mem.readInt(u16, postings_data[4..6], .little);
         if (post_version < 1 or post_version > FORMAT_VERSION) return null;
-        const file_count: u32 = if (post_version >= 3)
-            std.mem.readInt(u32, postings_data[6..10], .little)
-        else
-            std.mem.readInt(u16, postings_data[6..8], .little);
-
         const file_table_start: usize = if (post_version >= 3) blk: {
             if (postings_data.len < 51) return null;
             break :blk 51;
@@ -1975,6 +1995,11 @@ pub const TrigramIndex = struct {
             if (postings_data.len < 49) return null;
             break :blk 49;
         } else 8;
+        const file_count: u32 = if (post_version >= 3)
+            std.mem.readInt(u32, postings_data[6..10], .little)
+        else
+            std.mem.readInt(u16, postings_data[6..8], .little);
+        if (file_count > (postings_data.len - file_table_start) / 2) return null;
 
         // Parse file table
         var file_paths = try allocator.alloc([]u8, file_count);
@@ -2007,7 +2032,7 @@ pub const TrigramIndex = struct {
         const lk_version = std.mem.readInt(u16, lookup_data[4..6], .little);
         if (lk_version < 1 or lk_version > FORMAT_VERSION) return null;
         const entry_count = std.mem.readInt(u32, lookup_data[8..12], .little);
-        if (lookup_data.len < 12 + entry_count * @sizeOf(LookupEntry)) return null;
+        if (entry_count > (lookup_data.len - 12) / @sizeOf(LookupEntry)) return null;
 
         // Build in-memory index
         var result = TrigramIndex.init(allocator);
@@ -2194,56 +2219,44 @@ pub const MmapTrigramIndex = struct {
         return initFromDiskInner(io, dir_path, allocator) catch null;
     }
 
-    fn initFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !?MmapTrigramIndex {
+    fn initFromDiskInner(io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator) !MmapTrigramIndex {
         const postings_path = try std.fmt.allocPrint(allocator, "{s}/trigram.postings", .{dir_path});
         defer allocator.free(postings_path);
         const lookup_path = try std.fmt.allocPrint(allocator, "{s}/trigram.lookup", .{dir_path});
         defer allocator.free(lookup_path);
 
         // mmap postings file
-        const post_file = std.Io.Dir.cwd().openFile(io, postings_path, .{}) catch return null;
+        const post_file = try std.Io.Dir.cwd().openFile(io, postings_path, .{});
         defer post_file.close(io);
-        const post_size = post_file.length(io) catch return null;
-        if (post_size < 8) return null;
-        const postings_data = cio.mmapReadonly(post_file.handle, post_size) catch return null;
+        const post_size = try post_file.length(io);
+        if (post_size < 8) return error.InvalidData;
+        const postings_data = try cio.mmapReadonly(post_file.handle, post_size);
         errdefer cio.munmap(postings_data);
 
         // mmap lookup file
-        const lk_file = std.Io.Dir.cwd().openFile(io, lookup_path, .{}) catch {
-            cio.munmap(postings_data);
-            return null;
-        };
+        const lk_file = try std.Io.Dir.cwd().openFile(io, lookup_path, .{});
         defer lk_file.close(io);
-        const lk_size = lk_file.length(io) catch {
-            cio.munmap(postings_data);
-            return null;
-        };
-        if (lk_size < 12) {
-            cio.munmap(postings_data);
-            return null;
-        }
-        const lookup_data = cio.mmapReadonly(lk_file.handle, lk_size) catch {
-            cio.munmap(postings_data);
-            return null;
-        };
+        const lk_size = try lk_file.length(io);
+        if (lk_size < 12) return error.InvalidData;
+        const lookup_data = try cio.mmapReadonly(lk_file.handle, lk_size);
         errdefer cio.munmap(lookup_data);
 
         // Validate postings header
-        if (!std.mem.eql(u8, postings_data[0..4], &TrigramIndex.POSTINGS_MAGIC)) return null;
+        if (!std.mem.eql(u8, postings_data[0..4], &TrigramIndex.POSTINGS_MAGIC)) return error.InvalidData;
         const post_version = std.mem.readInt(u16, postings_data[4..6], .little);
-        if (post_version < 1 or post_version > TrigramIndex.FORMAT_VERSION) return null;
+        if (post_version < 1 or post_version > TrigramIndex.FORMAT_VERSION) return error.InvalidData;
+        const file_table_start: usize = if (post_version >= 3) blk: {
+            if (postings_data.len < 51) return error.InvalidData;
+            break :blk 51;
+        } else if (post_version >= 2) blk: {
+            if (postings_data.len < 49) return error.InvalidData;
+            break :blk 49;
+        } else 8;
         const file_count: u32 = if (post_version >= 3)
             std.mem.readInt(u32, postings_data[6..10], .little)
         else
             std.mem.readInt(u16, postings_data[6..8], .little);
-
-        const file_table_start: usize = if (post_version >= 3) blk: {
-            if (postings_data.len < 51) return null;
-            break :blk 51;
-        } else if (post_version >= 2) blk: {
-            if (postings_data.len < 49) return null;
-            break :blk 49;
-        } else 8;
+        if (file_count > (postings_data.len - file_table_start) / 2) return error.InvalidData;
 
         // Parse file table (we need owned path strings for lookups)
         var file_table = try allocator.alloc([]const u8, file_count);
@@ -2254,10 +2267,10 @@ pub const MmapTrigramIndex = struct {
         }
         var pos: usize = file_table_start;
         for (0..file_count) |i| {
-            if (pos + 2 > postings_data.len) return null;
+            if (pos + 2 > postings_data.len) return error.InvalidData;
             const path_len = std.mem.readInt(u16, postings_data[pos..][0..2], .little);
             pos += 2;
-            if (pos + path_len > postings_data.len) return null;
+            if (pos + path_len > postings_data.len) return error.InvalidData;
             file_table[i] = try allocator.dupe(u8, postings_data[pos .. pos + path_len]);
             parsed += 1;
             pos += path_len;
@@ -2273,11 +2286,11 @@ pub const MmapTrigramIndex = struct {
         const postings_start = pos;
 
         // Validate lookup header
-        if (!std.mem.eql(u8, lookup_data[0..4], &TrigramIndex.LOOKUP_MAGIC)) return null;
+        if (!std.mem.eql(u8, lookup_data[0..4], &TrigramIndex.LOOKUP_MAGIC)) return error.InvalidData;
         const lk_version = std.mem.readInt(u16, lookup_data[4..6], .little);
-        if (lk_version < 1 or lk_version > TrigramIndex.FORMAT_VERSION) return null;
+        if (lk_version < 1 or lk_version > TrigramIndex.FORMAT_VERSION) return error.InvalidData;
         const entry_count = std.mem.readInt(u32, lookup_data[8..12], .little);
-        if (lookup_data.len < 12 + entry_count * @sizeOf(TrigramIndex.LookupEntry)) return null;
+        if (entry_count > (lookup_data.len - 12) / @sizeOf(TrigramIndex.LookupEntry)) return error.InvalidData;
 
         return MmapTrigramIndex{
             .postings_data = postings_data,
