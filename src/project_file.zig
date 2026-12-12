@@ -177,6 +177,63 @@ pub fn readAllocNoFollow(
     };
 }
 
+/// Live CLI reads need neither a cache nor a second open for metadata. Stop
+/// finite ranges after the block containing the last requested newline.
+pub fn readForCli(io: std.Io, dir: std.Io.Dir, canonical_root: []const u8, path: []const u8, end: ?u32, allocator: std.mem.Allocator) !struct { bytes: []u8, size: u64 } {
+    const file = try openValidatedAtRoot(io, dir, canonical_root, path);
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const max_bytes = 64 * 1024 * 1024;
+    if (stat.kind != .file or stat.size > max_bytes) return error.InvalidFile;
+    const last = end orelse std.math.maxInt(u32);
+    if (last == std.math.maxInt(u32)) {
+        var reader = file.reader(io, &.{});
+        const bytes = try reader.interface.allocRemaining(allocator, .limited(max_bytes));
+        return .{ .bytes = bytes, .size = bytes.len };
+    }
+
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(allocator);
+    var remaining = last;
+    var buf: [8192]u8 = undefined;
+    while (bytes.items.len < stat.size) {
+        const n = try file.readPositionalAll(io, &buf, bytes.items.len);
+        if (n == 0) break;
+        const chunk = buf[0..@min(n, stat.size - bytes.items.len)];
+        try bytes.appendSlice(allocator, chunk);
+        if (bytes.items.len == n and std.mem.indexOfScalar(u8, chunk, 0) != null) break;
+        remaining -|= @intCast(std.mem.countScalar(u8, chunk, '\n'));
+        if (remaining == 0) break;
+    }
+    return .{ .bytes = try bytes.toOwnedSlice(allocator), .size = stat.size };
+}
+
+test "live line ranges stop at the needed block and keep the full binary probe" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..len];
+    var data: [20 * 1024]u8 = @splat('z');
+    @memcpy(data[0..4], "one\n");
+    @memcpy(data[8196..8203], "\nthree\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = &data });
+    const first = try readForCli(io, tmp.dir, root, "file", 1, t.allocator);
+    defer t.allocator.free(first.bytes);
+    try t.expectEqualStrings(data[0..8192], first.bytes);
+    const third = try readForCli(io, tmp.dir, root, "file", 3, t.allocator);
+    defer t.allocator.free(third.bytes);
+    try t.expectEqualStrings(data[0..16384], third.bytes);
+    data[8191] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = &data });
+    const binary = try readForCli(io, tmp.dir, root, "file", 1, t.allocator);
+    defer t.allocator.free(binary.bytes);
+    try t.expectEqual(0, binary.bytes[8191]);
+    try t.expectEqual(data.len, binary.size);
+}
+
 pub fn readAllocNoFollowAtRoot(
     io: std.Io,
     dir: std.Io.Dir,

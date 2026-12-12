@@ -50,6 +50,22 @@ systemctl --user enable --now codedb
 
 Or just run queries — the CLI auto-starts the daemon if it's not running.
 
+## Native CLI reads and storage
+
+`codedb [root] read path -L 10-30` reads the live file without starting a
+query daemon, scanning the repository, or loading a snapshot. Finite ranges
+stop after the block containing the last requested line (8 KiB blocks).
+
+By default, codedb targets **2 GiB** across rebuildable indexes under
+`~/.codedb/projects/`. Set `CODEDB_CACHE_MAX_MB` in MiB to change the target
+or set it to `0` to disable cleanup. After a central snapshot or word-index rebuild, codedb
+removes the oldest inactive projects' central snapshots, word indexes,
+trigram files and frequency tables first. These can be rebuilt on demand.
+The target is soft: the current project and active sessions are protected,
+even if they alone exceed it. Checkout snapshots, semantic indexes, logs and
+other files are outside this budget. MCP stops appending new query events
+when the next event would reach 256 KiB; existing logs aren't truncated.
+
 ## Commands
 
 ```

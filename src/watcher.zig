@@ -158,6 +158,8 @@ const WorkerParsedResults = struct {
     arena: std.heap.ArenaAllocator,
     items: []?PersistedScanFile = &.{},
     ready: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    word_shard: ?WordIndex = null,
+    trigram_shard: ?TrigramIndex = null,
     word_index_error: ?anyerror = null,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
@@ -197,8 +199,8 @@ const WorkerParsedResults = struct {
         return file;
     }
 
-    fn deinit(self: *WorkerParsedResults, backing: std.mem.Allocator) void {
-        _ = backing;
+    fn deinit(self: *WorkerParsedResults) void {
+        if (self.trigram_shard) |*shard| shard.deinit();
         for (self.items) |*maybe_file| {
             if (maybe_file.*) |*file| file.outline.deinit();
         }
@@ -1028,7 +1030,6 @@ fn parseInitialScanWorkerEntry(
     dir: std.Io.Dir,
     entry: InitialScanEntry,
     scratch_alloc: std.mem.Allocator,
-    word_shard: ?*WordIndex,
 ) ?PersistedScanFile {
     const persist = results.arena.allocator();
     const parsed = parseInitialScanEntry(io, dir, entry, persist, scratch_alloc) catch return null;
@@ -1040,7 +1041,7 @@ fn parseInitialScanWorkerEntry(
     defer if (!keep_content) persist.free(file.content);
 
     const outline_copy = explore_mod.Explorer.cloneOutlinePackedBorrowingPath(&file.outline, std.heap.c_allocator) catch return null;
-    if (word_shard) |ws| {
+    if (results.word_shard) |*ws| {
         if (results.word_index_error == null) {
             ws.indexFile(file.path, file.content) catch |err| {
                 results.word_index_error = err;
@@ -1056,7 +1057,7 @@ fn parseInitialScanWorkerEntry(
     };
 }
 
-fn initialScanWorker(io: std.Io, results: *WorkerParsedResults, dir: std.Io.Dir, entries: []const InitialScanEntry, word_shard: ?*WordIndex, trigram_shard: ?*TrigramIndex) void {
+fn initialScanWorker(io: std.Io, results: *WorkerParsedResults, dir: std.Io.Dir, entries: []const InitialScanEntry) void {
     // Read content directly into the persistent result arena, while allocating
     // transient parser state in a per-file scratch arena that is reset between
     // files. The final outline uses packed libc-owned storage so the main thread
@@ -1071,10 +1072,10 @@ fn initialScanWorker(io: std.Io, results: *WorkerParsedResults, dir: std.Io.Dir,
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     for (entries, 0..) |entry, index| {
-        _ = scratch.reset(.retain_capacity);
-        const file = parseInitialScanWorkerEntry(io, results, dir, entry, scratch.allocator(), word_shard);
+        _ = scratch.reset(.{ .retain_with_limit = max_indexed_file_bytes });
+        const file = parseInitialScanWorkerEntry(io, results, dir, entry, scratch.allocator());
         if (file) |f| {
-            if (trigram_shard) |ts| {
+            if (results.trigram_shard) |*ts| {
                 if (!f.skip_trigram and f.content.len <= max_trigram_file_bytes) {
                     ts.indexFile(f.path, f.content) catch {};
                 }
@@ -1152,82 +1153,21 @@ pub fn initialScanWithWorkerCount(io: std.Io, store: *Store, explorer: *Explorer
         return;
     }
 
-    const workers = try allocator.alloc(WorkerParsedResults, n_workers);
-    defer allocator.free(workers);
-    const threads = try allocator.alloc(std.Thread, n_workers);
-    defer allocator.free(threads);
-    for (workers) |*worker| worker.* = WorkerParsedResults.init(std.heap.page_allocator);
-    var workers_committed: usize = 0;
-    defer {
-        // Free any workers not yet committed (on error path).
-        for (workers[workers_committed..]) |*worker| worker.deinit(allocator);
-    }
-    var spawned: usize = 0;
-
-    // When the word index is enabled (cold `index`/`mcp` path), build it in
-    // parallel per-worker shards backed by each worker's arena, then merge the
-    // shards on the main thread after commit. This moves the word-index build —
-    // the dominant cost of the otherwise-serial commit loop — into the parallel
-    // region. Gated on skip_file_words because shards intentionally omit the
-    // per-file word set (file_words), so they only fit the bulk cold-index build
-    // (which never needs incremental removeFile); main.zig always sets it. Other
-    // paths keep the old serial behavior with zero overhead.
-    const use_shards = explorer.word_index.enabled and explorer.word_index.skip_file_words;
-    const shards: ?[]WordIndex = if (use_shards) try allocator.alloc(WordIndex, n_workers) else null;
-    defer if (shards) |sh| allocator.free(sh);
-    var joined: usize = 0;
-    errdefer for (threads[joined..spawned]) |thread| thread.join();
-
-    const chunk_size = entries.items.len / n_workers;
-    const remainder = entries.items.len % n_workers;
-    var offset: usize = 0;
-    for (workers, 0..) |*worker, i| {
-        const extra: usize = if (i < remainder) 1 else 0;
-        const count = chunk_size + extra;
-        const chunk = entries.items[offset .. offset + count];
-        offset += count;
-        try worker.prepare(count);
-        var shard_ptr: ?*WordIndex = null;
-        if (shards) |sh| {
-            sh[i] = WordIndex.init(worker.arena.allocator());
-            sh[i].skip_file_words = true;
-            shard_ptr = &sh[i];
-        }
-        threads[i] = try std.Thread.spawn(.{}, initialScanWorker, .{ io, worker, dir, chunk, shard_ptr, null });
-        spawned += 1;
-    }
-    const profile_spawn_done: i128 = if (profile) cio.nanoTimestamp() else 0;
-    // Shared Explorer maps remain serial, but consume ready slots while workers
-    // continue parsing. Worker/chunk order matches the prior cold-scan semantics
-    // for symbol precedence, cache eviction, dependency output, and persistence.
-    for (workers) |*worker| {
-        for (0..worker.items.len) |item_index| {
-            if (worker.takeReady(io, item_index)) |file| {
-                const content_hash = std.hash.Wyhash.hash(0, file.content);
-                try explorer.commitParsedFileAdoptOutline(file.path, file.content, file.outline, true, file.skip_trigram);
-                _ = store.refineLatestSnapshotHash(file.path, file.content.len, content_hash);
-            }
-        }
-    }
-    const profile_commit_done: i128 = if (profile) cio.nanoTimestamp() else 0;
-
-    for (threads[0..spawned]) |thread| thread.join();
-    joined = spawned;
-    const profile_join_done: i128 = if (profile) cio.nanoTimestamp() else 0;
-    for (workers) |*worker| {
-        if (worker.word_index_error) |err| return err;
-    }
-    if (shards) |sh| {
-        // Queries/status readers use Explorer.mu shared; publish the complete
-        // merged word index under one exclusive section so no reader can observe
-        // hash-map reallocations or a partially merged document range.
+    // Merge into a private index so a reader cannot observe a partial batch.
+    // Only bulk builds omit per-file word sets and can use these shards.
+    const use_shards = explorer.word_index.enabled and bulk_skip_file_words;
+    var words = WordIndex.init(explorer.allocator);
+    defer words.deinit();
+    var timings: ScanTimings = .{};
+    try scanParsedBatches(io, store, explorer, dir, entries.items, allocator, n_workers, if (use_shards) &words else null, null, if (profile) &timings else null);
+    if (use_shards) {
         explorer.mu.lock();
         defer explorer.mu.unlock();
-        for (sh) |*shard| try explorer.word_index.mergeShard(shard);
-    }
-    for (workers) |*worker| {
-        worker.deinit(allocator);
-        workers_committed += 1;
+        if (explorer.word_index.id_to_path.items.len == 0) {
+            std.mem.swap(WordIndex, &explorer.word_index, &words);
+        } else {
+            try explorer.word_index.mergeShard(&words);
+        }
     }
     if (profile) {
         const now = cio.nanoTimestamp();
@@ -1242,11 +1182,126 @@ pub fn initialScanWithWorkerCount(io: std.Io, store: *Store, explorer: *Explorer
             use_shards,
             to_ms(now - profile_start),
             to_ms(profile_collect_done - profile_start),
-            to_ms(profile_spawn_done - profile_collect_done),
-            to_ms(profile_commit_done - profile_spawn_done),
-            to_ms(profile_join_done - profile_commit_done),
-            to_ms(now - profile_join_done),
+            to_ms(timings.spawn_ns),
+            to_ms(timings.commit_ns),
+            to_ms(timings.join_ns),
+            to_ms(now - profile_collect_done - timings.spawn_ns - timings.commit_ns - timings.join_ns),
         });
+    }
+}
+
+// Bound the lifetime of raw source, pending outlines and arena-backed posting
+// lists together. A file-count limit alone would allow gigabytes of source;
+// a byte limit alone would leave tiny-file repositories with unbounded slots.
+const scan_batch_bytes = 16 * 1024 * 1024;
+const scan_batch_files = 2048;
+
+fn nextScanBatch(remaining: []const InitialScanEntry) []const InitialScanEntry {
+    var bytes: u64 = 0;
+    const batch = remaining[0..@min(remaining.len, scan_batch_files)];
+    for (batch, 0..) |entry, i| {
+        // The read gate rejects larger files before allocating anything.
+        if (entry.size > max_indexed_file_bytes) continue;
+        if (entry.size > scan_batch_bytes - bytes) return batch[0..i];
+        bytes += entry.size;
+    }
+    return batch;
+}
+
+test "parallel scan limits pending bytes and slots without dropping the tail" {
+    const testing = std.testing;
+    const entries = try testing.allocator.alloc(InitialScanEntry, scan_batch_files + 1);
+    defer testing.allocator.free(entries);
+    @memset(entries, .{ .path = &.{}, .size = 0, .stat_succeeded = true, .skip_trigram = false });
+    try testing.expectEqual(scan_batch_files, nextScanBatch(entries).len);
+    const full = scan_batch_bytes / max_indexed_file_bytes;
+    for (entries[0..full]) |*e| e.size = max_indexed_file_bytes;
+    entries[full].size = std.math.maxInt(u64); // skipped before read
+    entries[full + 1].size = 1;
+    const first = nextScanBatch(entries);
+    try testing.expectEqual(full + 1, first.len);
+    try testing.expectEqual(entries.len - first.len, nextScanBatch(entries[first.len..]).len);
+}
+
+const ScanTimings = struct {
+    spawn_ns: i128 = 0,
+    commit_ns: i128 = 0,
+    join_ns: i128 = 0,
+};
+
+fn scanParsedBatches(
+    io: std.Io,
+    store: *Store,
+    explorer: *Explorer,
+    dir: std.Io.Dir,
+    entries: []const InitialScanEntry,
+    allocator: std.mem.Allocator,
+    worker_count: usize,
+    words: ?*WordIndex,
+    trigrams: ?*TrigramIndex,
+    timings: ?*ScanTimings,
+) !void {
+    const capacity = @min(worker_count, scan_batch_files);
+    const workers = try allocator.alloc(WorkerParsedResults, capacity);
+    defer allocator.free(workers);
+    const threads = try allocator.alloc(std.Thread, capacity);
+    defer allocator.free(threads);
+
+    var remaining = entries;
+    while (remaining.len != 0) {
+        const start = if (timings != null) cio.nanoTimestamp() else 0;
+        const batch = nextScanBatch(remaining);
+        remaining = remaining[batch.len..];
+        const active = workers[0..@min(capacity, batch.len)];
+        for (active) |*worker| worker.* = WorkerParsedResults.init(std.heap.page_allocator);
+        var merged: usize = 0;
+        defer for (active[merged..]) |*worker| worker.deinit();
+        var spawned: usize = 0;
+        // On a partial spawn or failed commit, always join before freeing the
+        // results (including unpublished files) and any private shards.
+        errdefer for (threads[0..spawned]) |thread| thread.join();
+
+        var offset: usize = 0;
+        for (active, 0..) |*worker, i| {
+            const count = batch.len / active.len + @as(usize, @intFromBool(i < batch.len % active.len));
+            const chunk = batch[offset..][0..count];
+            offset += count;
+            try worker.prepare(count);
+            if (words != null) {
+                worker.word_shard = WordIndex.init(worker.arena.allocator());
+                worker.word_shard.?.skip_file_words = true;
+            }
+            if (trigrams != null) worker.trigram_shard = TrigramIndex.init(std.heap.c_allocator);
+            threads[i] = try std.Thread.spawn(.{}, initialScanWorker, .{ io, worker, dir, chunk });
+            spawned += 1;
+        }
+        const spawned_at = if (timings != null) cio.nanoTimestamp() else 0;
+        // Both commits and merges follow discovery order, preserving doc IDs,
+        // symbol precedence, cache eviction and posting order across batches.
+        for (active) |*worker| {
+            for (0..worker.items.len) |item_index| {
+                if (worker.takeReady(io, item_index)) |file| {
+                    const hash = std.hash.Wyhash.hash(0, file.content);
+                    try explorer.commitParsedFileAdoptOutline(file.path, file.content, file.outline, true, file.skip_trigram);
+                    _ = store.refineLatestSnapshotHash(file.path, file.content.len, hash);
+                }
+            }
+        }
+        const committed_at = if (timings != null) cio.nanoTimestamp() else 0;
+        for (threads[0..spawned]) |thread| thread.join();
+        spawned = 0;
+        if (timings) |t| {
+            t.spawn_ns += spawned_at - start;
+            t.commit_ns += committed_at - spawned_at;
+            t.join_ns += cio.nanoTimestamp() - committed_at;
+        }
+        for (active) |*worker| {
+            if (worker.word_index_error) |err| return err;
+            if (words) |dest| try dest.mergeShard(&worker.word_shard.?);
+            if (trigrams) |dest| try dest.mergeBulkShard(&worker.trigram_shard.?);
+            worker.deinit();
+            merged += 1;
+        }
     }
 }
 
@@ -1297,7 +1352,7 @@ fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.
     defer local.deinit();
     local.ensureTotalCapacity(4096) catch {};
     for (entries) |entry| {
-        if (shouldSkipFile(entry.path)) continue;
+        if (entry.size > max_trigram_file_bytes or shouldSkipFile(entry.path)) continue;
         const content = (readIndexableFile(io, dir, entry.path, std.heap.c_allocator, entry.size, false) catch continue) orelse continue;
         defer std.heap.c_allocator.free(content);
         if (content.len > max_trigram_file_bytes) continue;
@@ -1480,12 +1535,17 @@ pub fn initialScanWithTrigrams(
     // Single-worker fast path
     var tmp_tri = try trigram_alloc.create(TrigramIndex);
     tmp_tri.* = TrigramIndex.init(trigram_alloc);
+    errdefer {
+        tmp_tri.deinit();
+        trigram_alloc.destroy(tmp_tri);
+    }
     tmp_tri.owns_paths = true;
     tmp_tri.index.ensureTotalCapacity(131072) catch {};
     tmp_tri.path_to_id.ensureTotalCapacity(@intCast(@min(entries.items.len, 65536))) catch {};
 
     if (n_workers == 1) {
         for (entries.items) |entry| {
+            if (skip_outlines and entry.size > max_trigram_file_bytes) continue;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const parsed = parseInitialScanEntry(io, dir, entry, arena.allocator(), arena.allocator()) catch null;
@@ -1498,6 +1558,11 @@ pub fn initialScanWithTrigrams(
                 }
             }
         }
+        return tmp_tri;
+    }
+
+    if (!skip_outlines) {
+        try scanParsedBatches(io, store, explorer, dir, entries.items, allocator, n_workers, null, tmp_tri, null);
         return tmp_tri;
     }
 
@@ -1523,72 +1588,29 @@ pub fn initialScanWithTrigrams(
     const chunk_size = entries.items.len / n_workers;
     const remainder = entries.items.len % n_workers;
 
-    if (skip_outlines) {
-        // Read files + build trigrams into private shards in parallel.
-        var offset: usize = 0;
-        for (shards, 0..) |*shard, i| {
-            shard.* = TrigramIndex.init(std.heap.c_allocator);
-            shards_initialized += 1;
-            const extra: usize = if (i < remainder) 1 else 0;
-            const count = chunk_size + extra;
-            const chunk = entries.items[offset .. offset + count];
-            offset += count;
-            shard.index.ensureTotalCapacity(32768) catch {};
-            shard.path_to_id.ensureTotalCapacity(@intCast(count)) catch {};
-            threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, &build_errors[i] });
-            spawned += 1;
-        }
-        for (threads[0..spawned]) |thread| thread.join();
-        joined = true;
-        for (build_errors) |maybe_error| {
-            if (maybe_error) |err| return err;
-        }
-        for (shards) |*shard| {
-            try tmp_tri.mergeBulkShard(shard);
-            shard.deinit();
-            shards_deinitialized += 1;
-        }
-    } else {
-        // Parse outlines + build trigrams into private shards in parallel.
-        const workers = try allocator.alloc(WorkerParsedResults, n_workers);
-        defer allocator.free(workers);
-        for (workers) |*worker| worker.* = WorkerParsedResults.init(std.heap.page_allocator);
-        var workers_committed: usize = 0;
-        defer {
-            for (workers[workers_committed..]) |*worker| worker.deinit(allocator);
-        }
-
-        var offset: usize = 0;
-        for (workers, 0..) |*worker, i| {
-            shards[i] = TrigramIndex.init(std.heap.c_allocator);
-            shards_initialized += 1;
-            const extra: usize = if (i < remainder) 1 else 0;
-            const count = chunk_size + extra;
-            const chunk = entries.items[offset .. offset + count];
-            offset += count;
-            try worker.prepare(count);
-            threads[i] = try std.Thread.spawn(.{}, initialScanWorker, .{ io, worker, dir, chunk, null, &shards[i] });
-            spawned += 1;
-        }
-        // Commit outlines serially while workers may still be parsing. Trigram
-        // building happens on the worker threads inside the shards; the main
-        // thread only merges completed shards at the end.
-        for (workers, 0..) |*worker, wi| {
-            for (0..worker.items.len) |item_index| {
-                if (worker.takeReady(io, item_index)) |file| {
-                    explorer.commitParsedFileAdoptOutline(file.path, file.content, file.outline, true, true) catch continue;
-                }
-            }
-            threads[wi].join();
-            worker.deinit(allocator);
-            workers_committed += 1;
-        }
-        joined = true;
-        for (shards) |*shard| {
-            try tmp_tri.mergeBulkShard(shard);
-            shard.deinit();
-            shards_deinitialized += 1;
-        }
+    // Read files + build trigrams into private shards in parallel.
+    var offset: usize = 0;
+    for (shards, 0..) |*shard, i| {
+        shard.* = TrigramIndex.init(std.heap.c_allocator);
+        shards_initialized += 1;
+        const extra: usize = if (i < remainder) 1 else 0;
+        const count = chunk_size + extra;
+        const chunk = entries.items[offset .. offset + count];
+        offset += count;
+        shard.index.ensureTotalCapacity(32768) catch {};
+        shard.path_to_id.ensureTotalCapacity(@intCast(count)) catch {};
+        threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, &build_errors[i] });
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |thread| thread.join();
+    joined = true;
+    for (build_errors) |maybe_error| {
+        if (maybe_error) |err| return err;
+    }
+    for (shards) |*shard| {
+        try tmp_tri.mergeBulkShard(shard);
+        shard.deinit();
+        shards_deinitialized += 1;
     }
     return tmp_tri;
 }
@@ -3730,11 +3752,15 @@ test "notify drain uses exact metadata and refreshes the live fingerprint" {
     const new_stat = try stable_root.statFile(io, "keep.py", .{ .follow_symlinks = false });
     (known.getPtr("keep.py") orelse return error.TestUnexpectedResult).mtime =
         @intCast(@divTrunc(new_stat.mtime.nanoseconds, std.time.ns_per_ms));
-    try tmp.dir.writeFile(io, .{ .sub_path = "notify", .data = "keep.py\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "codedb.snapshot", .data = "generation" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "codedb.snapshot.e1.tmp", .data = "next generation" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notify", .data = "codedb.snapshot\ncodedb.snapshot.e1.tmp\nkeep.py\n" });
     const queue = try testing.allocator.create(EventQueue);
     defer testing.allocator.destroy(queue);
     queue.* = .{};
     drainNotifyFileFrom(io, store, explorer, queue, &known, testing.allocator, tmp.dir, "notify");
+    try testing.expect(!explorer.contents.contains("codedb.snapshot"));
+    try testing.expect(!explorer.contents.contains("codedb.snapshot.e1.tmp"));
     const refreshed = known.getPtr("keep.py") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(new_stat.mtime.nanoseconds, refreshed.mtime_ns);
     try testing.expectEqual(new_stat.ctime.nanoseconds, refreshed.ctime_ns);

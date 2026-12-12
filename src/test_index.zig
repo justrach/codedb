@@ -2003,6 +2003,49 @@ test "perf regression: bloom filter reduces scan work" {
     try testing.expect(cands.?.len < 25); // must eliminate at least half
 }
 
+test "disk index: repeated rename failures clean only the writer's temporary files" {
+    inline for (.{ WordIndex, TrigramIndex, TrigramIndex }, .{ "word.index", "trigram.postings", "trigram.lookup" }) |Index, target| {
+        var idx = Index.init(testing.allocator);
+        defer idx.deinit();
+        try idx.indexFile("src/a.zig", "pub fn alpha() void {}");
+
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+
+        // Block only this rename and probe the platform's error with another writer's temp.
+        try tmp.dir.createDirPath(io, target);
+        const marker = target ++ "/keep";
+        const other_tmp = target ++ ".deadbeef.tmp";
+        try tmp.dir.writeFile(io, .{ .sub_path = marker, .data = "original" });
+        try tmp.dir.writeFile(io, .{ .sub_path = other_tmp, .data = "other writer" });
+        const rename_error = if (tmp.dir.rename(other_tmp, tmp.dir, target, io)) |_|
+            return error.TestUnexpectedResult
+        else |err|
+            err;
+        for (0..3) |_| {
+            try testing.expectError(rename_error, idx.writeToDisk(io, dir_path, null));
+        }
+
+        const original = try tmp.dir.readFileAlloc(io, marker, testing.allocator, .limited(64));
+        defer testing.allocator.free(original);
+        try testing.expectEqualStrings("original", original);
+        const other = try tmp.dir.readFileAlloc(io, other_tmp, testing.allocator, .limited(64));
+        defer testing.allocator.free(other);
+        try testing.expectEqualStrings("other writer", other);
+        if (std.mem.eql(u8, target, "trigram.lookup")) {
+            // Postings were already published before the second rename failed.
+            _ = try tmp.dir.statFile(io, "trigram.postings", .{});
+        }
+        var iter = tmp.dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (std.mem.eql(u8, entry.name, other_tmp)) continue;
+            try testing.expect(!std.mem.endsWith(u8, entry.name, ".tmp"));
+        }
+    }
+}
+
 test "disk word index: round-trip write and read preserves hits" {
     const alloc = testing.allocator;
     var wi = WordIndex.init(alloc);
@@ -3307,6 +3350,33 @@ test "issue-593: mmap trigram index — removeFile takes effect and re-index mas
 
     // File accounting follows: 3 on disk, one removed.
     try testing.expectEqual(@as(u32, 2), any_idx.fileCount());
+}
+
+test "disk index: repeated rejected loads release partial indexes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPathFile(io, ".", &buf)];
+    var wi = WordIndex.init(testing.allocator);
+    defer wi.deinit();
+    var ti = TrigramIndex.init(testing.allocator);
+    defer ti.deinit();
+    try wi.indexFile("sample.py", "def test_token(): pass");
+    try ti.indexFile("sample.py", "def test_token(): pass");
+    try wi.writeToDisk(io, dir, null);
+    try ti.writeToDisk(io, dir, null);
+    // Fail late, after the readers have allocated their file tables.
+    const word = try tmp.dir.openFile(io, "word.index", .{ .mode = .read_write });
+    defer word.close(io);
+    try word.setLength(io, try word.length(io) - 1);
+    const lookup = try tmp.dir.openFile(io, "trigram.lookup", .{ .mode = .read_write });
+    defer lookup.close(io);
+    try lookup.writePositionalAll(io, "bad!", 0);
+    for (0..3) |_| {
+        try testing.expect(WordIndex.readFromDisk(io, dir, testing.allocator) == null);
+        try testing.expect(WordIndex.mmapFromDisk(io, dir, testing.allocator) == null);
+        try testing.expect(MmapTrigramIndex.initFromDisk(io, dir, testing.allocator) == null);
+    }
 }
 
 test "mmap word index: zero-copy load matches heap load and promotes on write" {

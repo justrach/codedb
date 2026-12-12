@@ -304,6 +304,11 @@ test "snapshot: restored outlines borrow strings (round-trip intact + clean dein
     const loaded = snapshot_mod.loadSnapshot(io, snap_path, &exp2, &store, testing.allocator);
     try testing.expect(loaded);
 
+    // Dropping the raw content must unpin the snapshot, but not the separate
+    // storage backing restored symbols. Subsequent clear/deinit is safe.
+    exp2.releaseContents();
+    try testing.expectEqual(@as(usize, 0), exp2.content_section_maps.items.len);
+    exp2.releaseContents();
     const outline = exp2.outlines.get("borrow_test_pkg/main.zig") orelse return error.MissingOutline;
     try testing.expect(outline.borrows_strings);
     try testing.expect(outline.imports.items.len >= 1);

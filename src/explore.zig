@@ -1888,6 +1888,7 @@ pub const Explorer = struct {
     call_graph_exact: bool = false,
     centrality_build_mu: cio.Mutex = .{},
     root_dir: ?std.Io.Dir = null,
+    cache_lease: ?std.Io.File = null,
     /// Absolute project root path (duped in setRoot) — needed to shell out to
     /// git for the co-change map (#550).
     root_path: ?[]const u8 = null,
@@ -1936,7 +1937,7 @@ pub const Explorer = struct {
     outline_section_bufs: std.ArrayList([]const u8) = .empty,
     /// mmap'd snapshot content sections adopted at load. The ContentCache stores
     /// borrowed (value_owned=false) slices into these for restored files, so they
-    /// must outlive the cache; munmap'd once here at Explorer.deinit.
+    /// must outlive the borrowed entries; released on cache clear or deinit.
     content_section_maps: std.ArrayList([]align(std.heap.page_size_min) const u8) = .empty,
     /// A snapshot-backed MCP can serve before the watcher's initial diff has
     /// reconciled edits made after the snapshot. ANN freshness waits for this
@@ -1994,11 +1995,23 @@ pub const Explorer = struct {
 
         const old_dir = self.root_dir;
         const old_path = self.root_path;
+        if (self.cache_lease) |lease| {
+            lease.close(self.io.?);
+            self.cache_lease = null;
+        }
         self.io = io;
         self.root_dir = new_dir;
         self.root_path = new_path;
         if (old_dir) |dir| dir.close(io);
         if (old_path) |path| self.allocator.free(path);
+    }
+
+    /// Only index users need a lease. Live reads and root validation don't
+    /// touch the project cache or create files in the user's home directory.
+    pub fn pinProjectCache(self: *Explorer) void {
+        if (self.cache_lease != null) return;
+        const root = self.root_path orelse return;
+        self.cache_lease = @import("cache_budget.zig").pin(self.io.?, root);
     }
 
     test "setRoot establishes one no-follow capability and swaps transactionally" {
@@ -2114,11 +2127,8 @@ pub const Explorer = struct {
         // Freed after outlines (above) since restored outlines borrow into these.
         for (self.outline_section_bufs.items) |b| self.allocator.free(b);
         self.outline_section_bufs.deinit(self.allocator);
-        // munmap'd after contents.deinit (above): the cache holds borrowed slices
-        // into these maps, but deinit skips freeing borrowed values, so the maps
-        // are still valid through it and only released here.
-        for (self.content_section_maps.items) |m| cio.munmap(m);
-        self.content_section_maps.deinit(self.allocator);
+        self.releaseContentMaps();
+        if (self.cache_lease) |lease| lease.close(self.io.?);
         if (self.root_dir) |d| {
             if (self.io) |io| d.close(io);
         }
@@ -2131,7 +2141,7 @@ pub const Explorer = struct {
     }
 
     /// Take ownership of an mmap'd snapshot content section that the ContentCache
-    /// borrows (value_owned=false) slices from. munmap'd at deinit.
+    /// borrows (value_owned=false) slices from until clear or deinit.
     pub fn adoptContentSection(self: *Explorer, map: []align(std.heap.page_size_min) const u8) !void {
         try self.content_section_maps.append(self.allocator, map);
     }
@@ -2151,12 +2161,21 @@ pub const Explorer = struct {
             else => 0,
         };
     }
+    // Only call after dropping all borrowed cache entries, with no active
+    // readers. Otherwise even a cleared cache pins the old snapshot on disk
+    // across atomic replacements. Restored outlines use separate buffers.
+    fn releaseContentMaps(self: *Explorer) void {
+        for (self.content_section_maps.items) |m| cio.munmap(m);
+        self.content_section_maps.clearAndFree(self.allocator);
+    }
+
     pub fn releaseContents(self: *Explorer) void {
         self.mu.lock();
         defer self.mu.unlock();
         self.contents.clear();
         self.content_hashes.clear();
         self.line_offsets.clear();
+        self.releaseContentMaps();
     }
 
     pub fn releaseSecondaryIndexes(self: *Explorer) void {
@@ -6327,6 +6346,12 @@ pub const Explorer = struct {
 
         var it = self.outlines.iterator();
         while (it.next()) |entry| {
+            // Only functions and methods contribute nodes. Exact Zig re-exports
+            // are still read on demand by extendCallGraphZigImportBindings.
+            const symbols = entry.value_ptr.symbols.items;
+            const first_func = for (symbols, 0..) |sym, i| {
+                if (sym.kind == .function or sym.kind == .method) break i;
+            } else continue;
             const path = entry.key_ptr.*;
             const ref = self.readContentForSearch(path, a) orelse continue;
             defer ref.deinit();
@@ -6344,7 +6369,7 @@ pub const Explorer = struct {
                 if (ch == '\n') offs.append(a, i + 1) catch break;
             }
             const nlines = offs.items.len;
-            for (entry.value_ptr.symbols.items) |sym| {
+            for (symbols[first_func..]) |sym| {
                 if (sym.kind != .function and sym.kind != .method) continue;
                 if (sym.line_start == 0 or sym.line_start > nlines) continue;
                 const start = offs.items[sym.line_start - 1];
