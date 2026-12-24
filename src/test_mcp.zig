@@ -4953,3 +4953,114 @@ test "OpenWispr: callers excludes Swift declarations, locals, and parameter labe
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:5") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:6") != null);
 }
+
+const ScratchProject = struct {
+    tmp: std.testing.TmpDir,
+    home_guard: EnvVarGuard,
+    profile_guard: EnvVarGuard,
+    root_buf: [std.fs.max_path_bytes]u8,
+    root_len: usize,
+    data_dir: []u8,
+
+    fn init(self: *ScratchProject) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDirPath(io, "project/src");
+        try self.tmp.dir.createDirPath(io, "home");
+        self.root_len = try self.tmp.dir.realPathFile(io, "project", &self.root_buf);
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const home = home_buf[0..try self.tmp.dir.realPathFile(io, "home", &home_buf)];
+        self.home_guard = EnvVarGuard.save("HOME");
+        self.profile_guard = EnvVarGuard.save("USERPROFILE");
+        errdefer self.restoreEnv();
+        cio.posixSetenv("HOME", home);
+        cio.posixSetenv("USERPROFILE", home);
+        self.data_dir = try bootstrap_mod.getDataDir(io, testing.allocator, self.root());
+    }
+
+    fn root(self: *const ScratchProject) []const u8 {
+        return self.root_buf[0..self.root_len];
+    }
+
+    fn write(self: *ScratchProject, sub_path: []const u8, data: []const u8) !void {
+        try self.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
+    }
+
+    fn commitAll(self: *const ScratchProject, allocator: std.mem.Allocator) !void {
+        const git_base = [_][]const u8{ "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/nonexistent" };
+        const init_res = cio.runCapture(.{ .allocator = allocator, .argv = &.{ "git", "init", "-q" }, .cwd = self.root() }) catch return error.SkipZigTest;
+        if (init_res.term != .Exited or init_res.term.Exited != 0) return error.SkipZigTest;
+        _ = try cio.runCapture(.{ .allocator = allocator, .argv = &(git_base ++ [_][]const u8{ "add", "-A" }), .cwd = self.root() });
+        const commit = try cio.runCapture(.{ .allocator = allocator, .argv = &(git_base ++ [_][]const u8{ "commit", "-q", "-m", "c" }), .cwd = self.root() });
+        try testing.expect(commit.term == .Exited and commit.term.Exited == 0);
+    }
+
+    fn scan(self: *const ScratchProject, cmd: []const u8, args: []const []const u8, store: *Store, explorer: *Explorer) !void {
+        var freq: ?*[256][256]u16 = null;
+        defer if (freq) |table| {
+            @import("index.zig").resetFrequencyTable();
+            testing.allocator.destroy(table);
+        };
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(testing.allocator);
+        var out = out_mod.Out{ .file = cio.File.stdout(), .alloc = testing.allocator, .sink = &sink };
+        try explorer.setRoot(io, self.root());
+        try bootstrap_mod.coldLoadOrScan(io, testing.allocator, store, explorer, &out, sty.off, cmd, args, 0, self.root(), self.data_dir, &freq);
+    }
+
+    fn scanOnce(self: *const ScratchProject, cmd: []const u8, args: []const []const u8) !void {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try self.scan(cmd, args, &store, &explorer);
+    }
+
+    fn trigramFilesFor(self: *const ScratchProject, word: []const u8, allocator: std.mem.Allocator) !usize {
+        var trigrams = TrigramIndex.readFromDisk(io, self.data_dir, allocator) orelse return error.TestUnexpectedResult;
+        defer trigrams.deinit();
+        const candidates = trigrams.candidates(word, allocator) orelse return 0;
+        return candidates.len;
+    }
+
+    fn restoreEnv(self: *const ScratchProject) void {
+        self.home_guard.restore();
+        self.profile_guard.restore();
+    }
+
+    fn deinit(self: *ScratchProject) void {
+        testing.allocator.free(self.data_dir);
+        self.restoreEnv();
+        self.tmp.cleanup();
+    }
+};
+
+test "issue-814: a first search finds a match in a file over the trigram size cap" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+
+    const filler = "# filler line\n";
+    const needle = "largefiletoken = 1\n";
+    const big = try testing.allocator.alloc(u8, filler.len * 112_000 + needle.len);
+    defer testing.allocator.free(big);
+    for (0..112_000) |i| @memcpy(big[i * filler.len ..][0..filler.len], filler);
+    @memcpy(big[big.len - needle.len ..], needle);
+    try project.write("project/src/big.py", big);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try project.scan("search", &.{"largefiletoken"}, &store, &explorer);
+    const results = try explorer.searchContent("largefiletoken", testing.allocator, 10);
+    defer {
+        for (results) |r| {
+            testing.allocator.free(r.path);
+            testing.allocator.free(r.line_text);
+        }
+        testing.allocator.free(results);
+    }
+    try testing.expectEqual(@as(usize, 1), results.len);
+}
