@@ -3722,3 +3722,52 @@ test "disk-backed line ranges do not reuse offsets for changed content" {
     try testing.expect(try ex.appendLineRange("fallback.zig", 2, 3, "       ", testing.allocator, &changed));
     try testing.expectEqualStrings("           2 | bbbb\n           3 | c\n", changed.items);
 }
+
+test "issue-800: word index rebuild keeps files indexed while it runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+
+    const filler = "def fillerword():\n    return fillervalue\n" ** 1500;
+    for (0..24) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "base{d}.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = filler });
+        try explorer.indexFile(name, filler);
+    }
+    explorer.releaseContents();
+
+    const Rebuild = struct {
+        explorer: *Explorer,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(ctx: *@This()) void {
+            ctx.started.store(true, .release);
+            ctx.explorer.rebuildWordIndex() catch {};
+        }
+    };
+    for (0..12) |attempt| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "late{d}.py", .{attempt});
+        var word_buf: [32]u8 = undefined;
+        const word = try std.fmt.bufPrint(&word_buf, "lateword{c}", .{@as(u8, 'a' + @as(u8, @intCast(attempt)))});
+        var content_buf: [64]u8 = undefined;
+        const content = try std.fmt.bufPrint(&content_buf, "def {s}():\n    return 1\n", .{word});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = content });
+
+        explorer.markWordIndexIncomplete(false);
+        var ctx = Rebuild{ .explorer = &explorer };
+        const thread = try std.Thread.spawn(.{}, Rebuild.run, .{&ctx});
+        while (!ctx.started.load(.acquire)) std.atomic.spinLoopHint();
+        cio.sleepMs(2);
+        try explorer.indexFile(name, content);
+        thread.join();
+
+        try testing.expect(explorer.wordIndexIsComplete());
+        try testing.expect(explorer.word_index.search(word).len > 0);
+    }
+}
