@@ -4352,5 +4352,7 @@ test "issue-806: the single-pass search scan indexes trigrams for the files it c
         std.heap.c_allocator.destroy(tri);
     }
     try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
-    try testing.expectEqual(@as(u32, 3), tri.fileCount());
+    const hits = tri.candidates("original", testing.allocator) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(usize, 3), hits.len);
 }
