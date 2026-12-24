@@ -3722,3 +3722,27 @@ test "disk-backed line ranges do not reuse offsets for changed content" {
     try testing.expect(try ex.appendLineRange("fallback.zig", 2, 3, "       ", testing.allocator, &changed));
     try testing.expectEqualStrings("           2 | bbbb\n           3 | c\n", changed.items);
 }
+
+test "issue-801: word index rebuild survives an indexed file that can no longer be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+    const kept = "def keptword():\n    return 1\n";
+    const gone = "def goneword():\n    return 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.py", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone.py", .data = gone });
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try explorer.indexFile("kept.py", kept);
+    try explorer.indexFile("gone.py", gone);
+    explorer.releaseContents();
+    explorer.markWordIndexIncomplete(false);
+    try tmp.dir.deleteFile(io, "gone.py");
+
+    try explorer.rebuildWordIndex();
+    try testing.expect(explorer.wordIndexIsComplete());
+    try testing.expect(explorer.word_index.search("keptword").len > 0);
+}
