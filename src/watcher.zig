@@ -4499,6 +4499,34 @@ test "issue-803: files the watcher discovers respect the trigram file cap" {
     try testing.expectEqual(@as(u32, 1), explorer.skip_trigram_files.count());
 }
 
+test "issue-806: the single-pass search scan indexes trigrams for the files it commits" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.py", "b.py", "c.py" };
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def original():\n    return 1\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    const tri = (try initialScanWithTrigrams(io, &store, &explorer, root, testing.allocator, std.heap.c_allocator, false)) orelse return error.TestUnexpectedResult;
+    defer {
+        tri.deinit();
+        std.heap.c_allocator.destroy(tri);
+    }
+    try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+    const hits = tri.candidates("original", testing.allocator) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(usize, 3), hits.len);
+}
+
 test "content probe re-applies ignore rules when an ignore file changed" {
     const testing = std.testing;
     const io = testing.io;

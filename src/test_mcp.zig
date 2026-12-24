@@ -5329,6 +5329,40 @@ test "issue-804: refreshed search preserves trigram coverage beyond the content 
     try testing.expectEqual(@as(usize, 3), paths.count());
 }
 
+test "issue-805: a search after an edit keeps the cached snapshot complete" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const root = project.root();
+    const git_head = @import("git.zig").getGitHead(root, testing.allocator) catch null;
+
+    try project.write("project/src/a.py", "def original():\n    return 1\n");
+    {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try watcher.initialScanWithWorkerCount(io, &store, &explorer, root, testing.allocator, false, 1);
+        try snapshot_mod.writeProjectCacheSnapshot(io, &explorer, root, testing.allocator);
+    }
+    cio.sleepMs(1100);
+    try project.write("project/src/b.py", "def brandnew():\n    return 2\n");
+    try project.scanOnce("search", &.{"brandnew"});
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try testing.expect(bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, project.data_dir, git_head, arena.allocator()));
+    try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+}
+
 test "a plain search persists the word index it had to rebuild" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
