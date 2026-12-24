@@ -5038,35 +5038,47 @@ const ScratchProject = struct {
 test "issue-810: a query rescans when the snapshot it measured cannot be loaded" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
-    var project: ScratchProject = undefined;
-    try project.init();
-    defer project.deinit();
-    const root = project.root();
+    for ([_]bool{ false, true }) |root_is_newest| {
+        var project: ScratchProject = undefined;
+        try project.init();
+        defer project.deinit();
+        const root = project.root();
+        const in_root = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{root});
+        defer testing.allocator.free(in_root);
+        const cached = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{project.data_dir});
+        defer testing.allocator.free(cached);
+        const older = if (root_is_newest) cached else in_root;
+        const newer = if (root_is_newest) in_root else cached;
+        const epoch: std.Io.Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(0) } };
 
-    try project.write("project/src/a.py", "def original():\n    return 1\n");
-    {
+        try project.write("project/src/a.py", "def original():\n    return 1\n");
+        var old_store = Store.init(testing.allocator);
+        defer old_store.deinit();
+        var old_explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer old_explorer.deinit();
+        try project.scan("tree", &.{}, &old_store, &old_explorer);
+        try std.Io.Dir.cwd().setTimestamps(io, cached, epoch);
+
+        try project.write("project/src/b.py", "def brandnew():\n    return 2\n");
+        try project.write("project/src/x.py", "def removed():\n    return 3\n");
+        {
+            var store = Store.init(testing.allocator);
+            defer store.deinit();
+            var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+            defer explorer.deinit();
+            try project.scan("tree", &.{}, &store, &explorer);
+            try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+            try snapshot_mod.writeSnapshot(io, &explorer, root, newer, testing.allocator);
+        }
+        try snapshot_mod.writeSnapshot(io, &old_explorer, root, older, testing.allocator);
+        try std.Io.Dir.cwd().setTimestamps(io, older, epoch);
+        try project.tmp.dir.deleteFile(io, "project/src/x.py");
+
         var store = Store.init(testing.allocator);
         defer store.deinit();
         var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
         defer explorer.deinit();
         try project.scan("tree", &.{}, &store, &explorer);
-        const in_root = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{root});
-        defer testing.allocator.free(in_root);
-        try snapshot_mod.writeSnapshot(io, &explorer, root, in_root, testing.allocator);
-        try std.Io.Dir.cwd().setTimestamps(io, in_root, .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(0) } });
-        const cached = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{project.data_dir});
-        defer testing.allocator.free(cached);
-        try std.Io.Dir.cwd().deleteFile(io, cached);
+        try testing.expect(explorer.outlines.contains("src/b.py"));
     }
-    try project.write("project/src/b.py", "def brandnew():\n    return 2\n");
-    try project.write("project/src/x.py", "def removed():\n    return 3\n");
-    try project.scanOnce("tree", &.{});
-    try project.tmp.dir.deleteFile(io, "project/src/x.py");
-
-    var store = Store.init(testing.allocator);
-    defer store.deinit();
-    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
-    defer explorer.deinit();
-    try project.scan("tree", &.{}, &store, &explorer);
-    try testing.expect(explorer.outlines.contains("src/b.py"));
 }
