@@ -652,12 +652,12 @@ pub fn coldLoadOrScan(
         // from in-memory outlines/contents — the trigram-only fast scan commits
         // neither, so the first-ever cold multi-word search ranked over an empty
         // index and returned nothing. Route it through the full single-pass scan
-        // (outlines + contents + trigrams); single-token and --regex searches
-        // keep the trigram-only fast path.
+        // (outlines + contents + trigrams), like a regex or a literal under
+        // three bytes; other single-token searches keep the trigram-only path.
         const search_skips_outlines = blk: {
             if (!first_cold_search) break :blk false;
             const sa = parseSearchArgs(args, cmd_args_start) catch break :blk true;
-            break :blk sa.use_regex or std.mem.indexOfScalar(u8, sa.query, ' ') == null;
+            break :blk !sa.use_regex and sa.query.len >= 3 and std.mem.indexOfScalar(u8, sa.query, ' ') == null;
         };
         if (is_search) {
             const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
