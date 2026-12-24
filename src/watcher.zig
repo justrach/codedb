@@ -4328,3 +4328,29 @@ test "issue-756: policy-file events invalidate descendants despite metadata coll
         try testing.expect(known.contains("src/deep/b.md"));
     }
 }
+
+test "issue-806: the single-pass search scan indexes trigrams for the files it commits" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.py", "b.py", "c.py" };
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def original():\n    return 1\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    const tri = (try initialScanWithTrigrams(io, &store, &explorer, root, testing.allocator, std.heap.c_allocator, false)) orelse return error.TestUnexpectedResult;
+    defer {
+        tri.deinit();
+        std.heap.c_allocator.destroy(tri);
+    }
+    try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+    try testing.expectEqual(@as(u32, 3), tri.fileCount());
+}
