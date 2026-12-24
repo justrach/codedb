@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cio = @import("cio.zig");
+const cache_budget = @import("cache_budget.zig");
 const explore_mod = @import("explore.zig");
 const Explorer = explore_mod.Explorer;
 const FileOutline = explore_mod.FileOutline;
@@ -1244,8 +1245,8 @@ fn loadSnapshotFast(
     const sec_base: usize = std.math.cast(usize, content_entry.offset) orelse return false;
     var heap_section: ?[]u8 = null;
     defer if (heap_section) |h| allocator.free(h);
-    // When the content comes from an mmap, the Explorer adopts it (munmap'd at its
-    // deinit) and the ContentCache borrows zero-copy slices into it — no per-file
+    // When the content comes from an mmap, the Explorer adopts it until cache
+    // clear or deinit. ContentCache borrows zero-copy slices into it — no per-file
     // content dupe. The heap fallback is transient (freed below), so in that case
     // the content is duped into the cache as usual.
     var pending_map: ?[]align(std.heap.page_size_min) const u8 = null;
@@ -1844,6 +1845,7 @@ fn copyToProjectCache(io: std.Io, explorer: *Explorer, root_path: []const u8, pr
     const source = try openRegularFileNoFollow(io, source_dir, source_name);
     defer source.close(io);
     try copyOpenFileAtomic(io, source, central_dir, "codedb.snapshot", allocator);
+    cache_budget.enforce(io, hash, allocator);
 }
 
 pub fn writeProjectCacheSnapshot(
@@ -1867,6 +1869,7 @@ pub fn writeProjectCacheSnapshot(
     try writePrivateFileAtomic(io, central_dir, "project.txt", root_path, allocator);
 
     try writeSnapshot(io, explorer, root_path, secondary, allocator);
+    cache_budget.enforce(io, hash, allocator);
 }
 
 fn writeJsonEscaped(writer: anytype, s: []const u8) !void {

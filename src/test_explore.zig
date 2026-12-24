@@ -100,6 +100,78 @@ test "issue-725: scoped edges resolve imports and skip same-language ambiguity" 
     try testing.expectEqual(@as(usize, 0), ambiguous_edges.items.len);
 }
 
+test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
+    const body =
+        \\fn parse<'a>(src: &'a str) -> Token<'a> {
+        \\    let t = lex(src);
+        \\    finish(t)
+        \\}
+    ;
+    const callees = try codegraph.extractCalleesForPath(testing.allocator, body, "src/lib.rs");
+    defer testing.allocator.free(callees);
+    var found_lex = false;
+    var found_finish = false;
+    for (callees) |c| {
+        if (std.mem.eql(u8, c.name, "lex")) found_lex = true;
+        if (std.mem.eql(u8, c.name, "finish")) found_finish = true;
+    }
+    try testing.expect(found_lex);
+    try testing.expect(found_finish);
+
+    const funcs = [_]codegraph.FuncInput{
+        .{ .id = 0, .body = body, .path = "src/lib.rs" },
+        .{ .id = 1, .body = "", .path = "src/lib.rs" },
+    };
+    const paths = [_][]const u8{ "src/lib.rs", "src/lib.rs" };
+    const groups = [_]u8{ 1, 1 };
+    const lex_ids = [_]codegraph.NodeId{1};
+    var resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+    defer resolve.deinit();
+    try resolve.put("lex", &lex_ids);
+    var edges = try codegraph.buildEdgesScoped(testing.allocator, &funcs, &resolve, &paths, &groups, false);
+    defer edges.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), edges.items.len);
+    var approx = try codegraph.buildEdgesApproximate(testing.allocator, &funcs, &resolve, &groups, false);
+    defer approx.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), approx.items.len);
+
+    const unit_bodies = [_][]const u8{
+        "fn scan(&self, marker: &'ctx ()) { token(); }",
+        "fn scan(&self, marker: &'r#ctx ()) { token(); }",
+        "fn scan(&self, marker: &'λctx ()) { token(); }",
+        "fn scan(&self, marker: &'r#λctx ()) { token(); }",
+    };
+    for (unit_bodies) |unit_body| {
+        const unit = try codegraph.extractCalleesForPath(testing.allocator, unit_body, "src/lib.rs");
+        defer testing.allocator.free(unit);
+        var found_token = false;
+        for (unit) |c| {
+            try testing.expect(!std.mem.eql(u8, c.name, "ctx"));
+            if (std.mem.eql(u8, c.name, "token")) found_token = true;
+        }
+        try testing.expect(found_token);
+        const unit_funcs = [_]codegraph.FuncInput{
+            .{ .id = 0, .body = unit_body, .path = "src/lib.rs" },
+            .{ .id = 1, .body = "", .path = "src/lib.rs" },
+        };
+        const ctx_ids = [_]codegraph.NodeId{1};
+        var ctx_resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+        defer ctx_resolve.deinit();
+        try ctx_resolve.put("ctx", &ctx_ids);
+        var ctx_edges = try codegraph.buildEdgesScoped(testing.allocator, &unit_funcs, &ctx_resolve, &paths, &groups, false);
+        defer ctx_edges.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), ctx_edges.items.len);
+        var ctx_approx = try codegraph.buildEdgesApproximate(testing.allocator, &unit_funcs, &ctx_resolve, &groups, false);
+        defer ctx_approx.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), ctx_approx.items.len);
+    }
+
+    const py = try codegraph.extractCalleesForPath(testing.allocator, "x = 'foo(bar)'\nreal()\n", "app.py");
+    defer testing.allocator.free(py);
+    try testing.expectEqual(@as(usize, 1), py.len);
+    try testing.expectEqualStrings("real", py[0].name);
+}
+
 test "issue-725: scoped edges prefer the longest exact import qualifier" {
     const imports = [_]codegraph.ImportBinding{
         .{ .alias = "zigrep", .target_path = "zigrep/src/root.zig" },
@@ -554,6 +626,31 @@ test "issue-685: document graph tracks incremental targets updates removals and 
     try explorer.indexFile("docs/a.md", "[B](b.md)\n");
     explorer.removeFile("docs/b.md");
     try testing.expectEqual(@as(usize, 0), explorer.document_graph.getForwardDeps("docs/a.md").?.len);
+}
+
+test "issue-790: markdown_graph: shorter inner fence does not close a longer code fence" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("docs/b.md", "b\n");
+    try explorer.indexFile("docs/c.md", "c\n");
+    try explorer.indexFile("docs/a.md", "````md\n```\n[B](b.md)\n```\n````\n[C](c.md)\n");
+
+    const links = explorer.document_graph.getForwardDeps("docs/a.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), links.len);
+    try testing.expectEqualStrings("docs/c.md", links[0]);
+
+    try explorer.indexFile("docs/e.md", "e\n");
+    try explorer.indexFile("docs/d.md", "```\n~~~\n[B](b.md)\n```zig\n[B](b.md)\n```\n[C](c.md)\n```\n[B](b.md)\n```\n[E](e.md)\n");
+    const guarded = explorer.document_graph.getForwardDeps("docs/d.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), guarded.len);
+    try testing.expectEqualStrings("docs/c.md", guarded[0]);
+    try testing.expectEqualStrings("docs/e.md", guarded[1]);
+
+    try explorer.indexFile("docs/f.md", "1. step\n\n    ```sh\n    [B](b.md)\n    ```\n[C](c.md)\n");
+    const listed = explorer.document_graph.getForwardDeps("docs/f.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("docs/c.md", listed[0]);
 }
 
 test "issue-685: dense document traversal is capped at 64 results" {
@@ -1550,6 +1647,31 @@ test "issue-224: Python def line_end covers full body" {
     const sym = results[0].symbol;
     try testing.expectEqual(@as(u32, 1), sym.line_start);
     try testing.expectEqual(@as(u32, 3), sym.line_end);
+}
+
+test "issue-786: explore: Python def line_end stops at column-0 line inside triple-quoted string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    const cases = [_]struct { path: []const u8, src: []const u8, name: []const u8, end: u32 }{
+        .{ .path = "a.py", .name = "build_query", .end = 6, .src = "def build_query(table):\n    sql = \"\"\"\nSELECT *\nFROM t\n\"\"\"\n    return sql.format(table)\n\ndef other():\n    pass\n" },
+        .{ .path = "b.py", .name = "quoted", .end = 3, .src = "def quoted():\n    x = \"'''\"  # \"\"\"\n    return x\nFLAG = 1\n" },
+        .{ .path = "c.py", .name = "escaped", .end = 2, .src = "def escaped():\n    s = \"\"\"a\\\"\"\"b\"\"\"\nFLAG = 1\n" },
+        .{ .path = "d.py", .name = "unclosed", .end = 3, .src = "def unclosed():\n    s = \"\"\"\n    text\ndef next_fn():\n    pass\n" },
+        .{ .path = "e.py", .name = "eof_open", .end = 3, .src = "def eof_open():\n    s = \"\"\"\n    text\n" },
+        .{ .path = "f.py", .name = "sig_default", .end = 6, .src = "def sig_default(\n    s: str = \"\"\"first\nsecond\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+        .{ .path = "g.py", .name = "sig_swallow", .end = 6, .src = "def sig_swallow(\n    s: str = \"\"\"first\n    second\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+    };
+    for (cases) |case| {
+        try explorer.indexFile(case.path, case.src);
+        const results = try explorer.findAllSymbols(case.name, alloc);
+        defer alloc.free(results);
+        try testing.expect(results.len == 1);
+        try testing.expectEqual(case.end, results[0].symbol.line_end);
+    }
 }
 
 test "issue-108: detectLanguage handles .tf and .tfvars" {
@@ -3884,4 +4006,41 @@ test "issue-795: explore: hostile nested Python f-string fields terminate" {
     const after = try explorer.findAllSymbols("later", alloc);
     defer alloc.free(after);
     try testing.expectEqual(@as(usize, 1), after.len);
+}
+
+test "issue-781: explore: Rust lifetime quote breaks findBraceEnd line_end" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("lt.rs",
+        \\pub fn first<'a>(s: &'a str) -> &'a str {
+        \\    let n = s.len();
+        \\    &s[..n]
+        \\}
+        \\
+        \\pub fn second() -> u32 {
+        \\    let x = 1;
+        \\    x + 1
+        \\}
+        \\
+        \\pub fn third() {
+        \\    let c = '{';
+        \\    let d = '}';
+        \\    'outer: loop { break 'outer; }
+        \\}
+    );
+
+    var outline = (try explorer.getOutline("lt.rs", testing.allocator)).?;
+    defer outline.deinit();
+    var first_end: u32 = 0;
+    var second_end: u32 = 0;
+    var third_end: u32 = 0;
+    for (outline.symbols.items) |s| {
+        if (std.mem.eql(u8, s.name, "first")) first_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "second")) second_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "third")) third_end = s.line_end;
+    }
+    try testing.expectEqual(@as(u32, 9), second_end);
+    try testing.expectEqual(@as(u32, 4), first_end);
+    try testing.expectEqual(@as(u32, 15), third_end);
 }

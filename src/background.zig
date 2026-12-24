@@ -218,6 +218,7 @@ pub fn triggerScanFromRoots(ctx: *mcp_server.DeferredScan, abs_root: []const u8)
         ctx.triggered.store(false, .release);
         return;
     };
+    ctx.explorer.pinProjectCache();
     var data_dir_transferred = false;
     defer if (!data_dir_transferred) ctx.allocator.free(data_dir);
 

@@ -1,1 +1,1 @@
-pub const semver = "0.2.5866";
+pub const semver = "0.2.5867";

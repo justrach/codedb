@@ -236,6 +236,8 @@ pub fn runSnapshot(ctx: *RunCtx) void {
     } else {
         persistWordIndexToDisk(io, explorer, data_dir, git_head);
     }
+    // Unlike reindex, this command persists words after the snapshot.
+    @import("cache_budget.zig").enforce(io, std.hash.Wyhash.hash(0, abs_root), allocator);
     const elapsed = cio.nanoTimestamp() - t0;
     var dur_buf: [64]u8 = undefined;
     out.p("{s}\xe2\x9c\x93{s} {s}snapshot{s}  {s}{s}{s}  {s}{d} files{s}  {s}{s}{s}\n", .{

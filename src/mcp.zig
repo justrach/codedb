@@ -414,6 +414,20 @@ const ProjectCache = struct {
         try candidate.setRoot(io, parsed_path);
         const canonical_root = candidate.root_path orelse return error.PathNotAllowed;
 
+        // Explicit `project` often names the already live project. Reuse it
+        // after the same root validation rather than pinning a second snapshot,
+        // word index and semantic cache. An empty default still needs #353's
+        // snapshot fallback. Don't bypass the startup mutation gate.
+        if (getScanState() == .ready and default_store.currentSeq() != 0) {
+            if (default_exp.root_dir) |stable| {
+                if (std.mem.eql(u8, canonical_root, default_exp.root_path.?) and
+                    project_file_read.rootMatchesPath(io, stable, canonical_root))
+                {
+                    return ProjectCtx{ .explorer = default_exp, .store = default_store, .snapshot_cache = &self.default_snapshot_cache, .deps_cache = &self.default_deps_cache, .semantic_cache = &self.default_semantic_cache };
+                }
+            }
+        }
+
         self.mu.lock();
         defer self.mu.unlock();
 
@@ -435,6 +449,7 @@ const ProjectCache = struct {
         };
         new_entry.explorer = candidate;
         candidate_live = false;
+        new_entry.explorer.pinProjectCache();
         new_entry.store = Store.init(self.alloc);
         new_entry.snapshot_cache = .{};
         new_entry.deps_cache = .{};
@@ -465,9 +480,6 @@ const ProjectCache = struct {
                 new_entry.explorer.deinit();
                 self.alloc.free(new_entry.path);
                 self.alloc.destroy(new_entry);
-                if (default_exp.root_path != null and std.mem.eql(u8, canonical_root, default_exp.root_path.?) and default_store.currentSeq() > 0) {
-                    return ProjectCtx{ .explorer = default_exp, .store = default_store, .snapshot_cache = &self.default_snapshot_cache, .deps_cache = &self.default_deps_cache, .semantic_cache = &self.default_semantic_cache };
-                }
                 return error.SnapshotLoadFailed;
             }
         }
@@ -5996,6 +6008,7 @@ fn handleIndex(
         return;
     };
     defer alloc.free(data_dir);
+    build_explorer.pinProjectCache();
     const snapshot_path = std.fmt.allocPrint(alloc, "{s}/codedb.snapshot", .{abs_path}) catch {
         out.appendSlice(alloc, "error: alloc failed") catch {};
         return;
@@ -6004,6 +6017,9 @@ fn handleIndex(
 
     const build_result: ?anyerror = blk: {
         bootstrap_mod.saveProjectInfo(io, alloc, data_dir, abs_path) catch |err| break :blk err;
+        // Persist once from the scan cache below. Building worker-local word
+        // shards here would overlap their peak with the live MCP indexes.
+        build_explorer.word_index.enabled = false;
         watcher.initialScan(io, &build_store, &build_explorer, abs_path, alloc, true) catch |err| break :blk err;
         const git_head = git_mod.getGitHeadDir(io, build_explorer.root_dir.?, alloc) catch null;
         if (build_explorer.outlines.count() > 0) {
@@ -6044,6 +6060,7 @@ fn handleIndex(
             out.appendSlice(alloc, "error: indexed snapshot but project root is not safely readable") catch {};
             return;
         };
+        default_explorer.pinProjectCache();
         if (snapshot_mod.loadSnapshotValidated(io, snapshot_path, abs_path, default_explorer, default_store, alloc)) {
             loadProjectTrigramFromDiskIfPresent(io, default_explorer, abs_path, alloc);
             if (default_explorer.outlines.count() > 1000) {
@@ -7093,12 +7110,70 @@ fn escapeJsonStr(input: []const u8, out: *[256]u8) usize {
 
 fn appendToWal(io: std.Io, line: []const u8) void {
     const path = query_log_path orelse return;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .write_only }) catch blk: {
-        break :blk std.Io.Dir.cwd().createFile(io, path, .{}) catch return;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const dir = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+
+    // Warmup reads the whole file and rejects lengths at or above its limit.
+    // Keep new logs readable by both warmup and the larger combo-boost reader.
+    const max_bytes = @import("warmup.zig").max_log_tail_bytes - 1;
+    appendToWalAt(io, dir, std.fs.path.basename(path), line, max_bytes);
+}
+
+fn openQueryWal(io: std.Io, dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    // Read/write avoids waiting for a reader if the path names a FIFO.
+    var file = dir.openFile(io, name, .{
+        .mode = .read_write,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return dir.createFile(io, name, .{
+            .exclusive = true,
+            .truncate = false,
+            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+            .resolve_beneath = true,
+        }),
+        else => return err,
     };
+    project_file_read.prepareNoFollowFile(&file);
+    return file;
+}
+
+fn appendToWalAt(io: std.Io, dir: std.Io.Dir, name: []const u8, line: []const u8, max_bytes: u64) void {
+    const file = openQueryWal(io, dir, name) catch return;
     defer file.close(io);
-    const end_offset = file.length(io) catch return;
-    file.writePositionalAll(io, line, end_offset) catch {};
+
+    // Other MCP processes can share this log. Lock through the size check and
+    // write; on contention or insufficient room, drop only the new event.
+    if (!(file.tryLock(io, .exclusive) catch return)) return;
+    const stat = file.stat(io) catch return;
+    if (stat.kind != .file or stat.nlink != 1 or line.len > max_bytes -| stat.size) return;
+    file.writePositionalAll(io, line, stat.size) catch {};
+}
+
+test "query WAL skips whole events without disturbing existing records" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const name = "queries.log";
+    const prior = "{\"ev\":\"other\"}\n";
+    const query = "{\"ev\":\"query\"}\n";
+    const access = "{\"ev\":\"access\"}\n";
+    const cap = prior.len + query.len;
+    appendToWalAt(io, tmp.dir, name, prior, cap);
+    {
+        const held = try tmp.dir.openFile(io, name, .{ .mode = .read_write });
+        defer held.close(io);
+        try testing.expect(try held.tryLock(io, .exclusive));
+        appendToWalAt(io, tmp.dir, name, "{}\n", cap);
+    }
+    appendToWalAt(io, tmp.dir, name, access, cap); // One byte too long.
+    appendToWalAt(io, tmp.dir, name, query, cap); // Exact fit.
+    appendToWalAt(io, tmp.dir, name, access, cap); // Full.
+    appendToWalAt(io, tmp.dir, name, query, cap - 1); // Already oversized.
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(prior ++ query, try tmp.dir.readFile(io, name, &buf));
 }
 
 fn logQuery(io: std.Io, tool: []const u8, query: []const u8, result_bytes: usize, latency_ns: i128) void {
@@ -7898,6 +7973,13 @@ test "issue-353: explicit default project loads snapshot when default explorer i
     try testing.expect(ctx.explorer != &default_explorer);
     try testing.expect(ctx.explorer.outlines.contains("src/main.zig"));
     try testing.expectEqual(@as(u64, 0), default_store.currentSeq());
+
+    // Once the default is live, prefer it over the on-disk snapshot.
+    try default_explorer.indexFile("src/main.zig", "pub fn live() void {}\n");
+    _ = try default_store.recordSnapshot("src/main.zig", 22, 0);
+    const live = try cache.get(io, project_path, &default_explorer, &default_store);
+    try testing.expect(live.explorer == &default_explorer);
+    try testing.expect(live.semantic_cache == &cache.default_semantic_cache);
 }
 
 test "issue-353: project cache invalidation reloads newly written snapshots" {

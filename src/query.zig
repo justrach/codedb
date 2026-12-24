@@ -397,31 +397,19 @@ pub fn runQuery(io: std.Io, allocator: std.mem.Allocator, explorer: *Explorer, s
         };
         const canonical_root = explorer.root_path orelse return 1;
         if (!project_file.rootMatchesPath(io, root_dir, root)) return 1;
-        _ = project_file.statNoFollowAtRoot(io, root_dir, canonical_root, path) catch {
+        const t0 = cio.nanoTimestamp();
+        const live = project_file.readForCli(io, root_dir, canonical_root, path, line_end, allocator) catch {
             out.p("{s}\xe2\x9c\x97{s} file read not allowed: {s}{s}{s}\n", .{
                 s.red, s.reset, s.bold, path, s.reset,
             });
             return 1;
         };
-        const t0 = cio.nanoTimestamp();
-        // Prefer indexed content (matches the indexed view), fall back to disk
-        // reads anchored at the resolved project root — NOT cwd. Pre-fix, an
-        // explicit `codedb /path/to/proj read foo.zig` would read `./foo.zig`
-        // from wherever the user happened to invoke it.
-        const cached = explorer.getContent(path, allocator) catch null;
-        const content_owned = if (cached) |c| c else blk: {
-            break :blk project_file.readAllocNoFollowAtRoot(io, root_dir, canonical_root, path, allocator, .limited(10 * 1024 * 1024)) catch {
-                out.p("{s}\xe2\x9c\x97{s} not indexed and disk read failed: {s}{s}{s}\n", .{
-                    s.red, s.reset, s.bold, path, s.reset,
-                });
-                return 1;
-            };
-        };
+        const content_owned = live.bytes;
         defer allocator.free(content_owned);
         // Binary detection (NUL byte in first 8KB) — stub instead of dumping raw bytes
         const probe_len = @min(content_owned.len, 8 * 1024);
         if (std.mem.indexOfScalar(u8, content_owned[0..probe_len], 0) != null) {
-            out.p("{s}\xe2\x9c\x97{s} binary file: {d} bytes\n", .{ s.yellow, s.reset, content_owned.len });
+            out.p("{s}\xe2\x9c\x97{s} binary file: {d} bytes\n", .{ s.yellow, s.reset, live.size });
             return 0;
         }
         const elapsed = cio.nanoTimestamp() - t0;

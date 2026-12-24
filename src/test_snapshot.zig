@@ -83,6 +83,27 @@ test "snapshot_json: snapshot builds and is valid JSON" {
     try testing.expect(symbol_index.contains("version"));
 }
 
+test "issue-782: snapshot_json: control chars other than \\n\\r\\t must be escaped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    try explorer.indexFile("src/color.py", "def red(s): return '\x1b[31m' + s\n");
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+
+    const snap = try snapshot_json.buildSnapshot(&explorer, &store, testing.allocator);
+    defer testing.allocator.free(snap);
+
+    for (snap) |c| try testing.expect(c >= 0x20);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, snap, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("symbol_index").?.object.contains("red"));
+}
+
 test "issue-44: snapshot stale after working tree changes cause stale query results" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -304,6 +325,11 @@ test "snapshot: restored outlines borrow strings (round-trip intact + clean dein
     const loaded = snapshot_mod.loadSnapshot(io, snap_path, &exp2, &store, testing.allocator);
     try testing.expect(loaded);
 
+    // Dropping the raw content must unpin the snapshot, but not the separate
+    // storage backing restored symbols. Subsequent clear/deinit is safe.
+    exp2.releaseContents();
+    try testing.expectEqual(@as(usize, 0), exp2.content_section_maps.items.len);
+    exp2.releaseContents();
     const outline = exp2.outlines.get("borrow_test_pkg/main.zig") orelse return error.MissingOutline;
     try testing.expect(outline.borrows_strings);
     try testing.expect(outline.imports.items.len >= 1);

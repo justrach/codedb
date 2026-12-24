@@ -10,7 +10,7 @@ const AtomicCounter = if (builtin.cpu.arch == .wasm32) u32 else u64;
 /// Values are owned by default (duped on put), but `putBorrowed` stores a value
 /// that aliases externally-owned memory (e.g. a retained mmap of the snapshot
 /// content section): `value_owned=false` so it is never freed by the cache —
-/// the borrowed bytes must outlive the cache (the Explorer munmaps at deinit).
+/// the borrowed bytes must outlive the entries (until clear or deinit).
 /// Zero dynamic allocation past init (for owned-value puts; borrowed puts don't
 /// allocate the value at all).
 pub const ContentCache = struct {
@@ -160,10 +160,10 @@ pub const ContentCache = struct {
     }
 
     /// Like `put`, but `value` aliases externally-owned memory that outlives the
-    /// cache (a retained mmap of the snapshot content section). The value is
+    /// entry (a retained mmap of the snapshot content section). The value is
     /// stored as-is (no dupe) and is never freed by the cache; the key is still
     /// duped/owned as usual. The caller guarantees `value`'s backing stays valid
-    /// for as long as the entry can live (until Explorer.deinit munmaps it).
+    /// for as long as the entry can live.
     /// Borrowed values are exempt from the byte budget.
     pub fn putBorrowed(self: *ContentCache, key: []const u8, value: []const u8) !void {
         return self.putImpl(key, value, false);
