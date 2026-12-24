@@ -4254,6 +4254,54 @@ test "issue-756: recursive scheduled work bounds quiet walks and verifies conten
     try testing.expect(std.mem.indexOf(u8, moved_outline.items, "moved_directory_symbol") != null);
 }
 
+test "issue-803: files the watcher discovers respect the trigram file cap" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.py", "b.py", "c.py" };
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def original():\n    return 1\n" });
+    }
+    cio.posixSetenv("CODEDB_TRIGRAM_CAP", "2");
+    defer cio.posixUnsetenv("CODEDB_TRIGRAM_CAP");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expectEqual(@as(u32, 3), known.count());
+    var with_trigrams: usize = 0;
+    for (names) |name| {
+        if (explorer.trigram_index.containsFile(name)) with_trigrams += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), with_trigrams);
+    try testing.expectEqual(@as(u32, 1), explorer.skip_trigram_files.count());
+}
+
 test "issue-756: policy-file events invalidate descendants despite metadata collisions" {
     const testing = std.testing;
     const io = testing.io;
