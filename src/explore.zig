@@ -2948,6 +2948,13 @@ pub const Explorer = struct {
         self.pruneSkipTrigramLocked();
     }
 
+    pub fn trigramCapBlocks(self: *Explorer, path: []const u8, cap: usize) bool {
+        self.mu.lockShared();
+        defer self.mu.unlockShared();
+        const heap = self.trigram_index.asHeap() orelse return false;
+        return heap.fileCount() >= cap and !self.trigram_index.containsFile(path);
+    }
+
     /// A snapshot and its sidecars are written separately. An interrupted scan
     /// can leave a newer sidecar with paths outside the restored project.
     /// Never prune the snapshot's fallback scan set using such a sidecar.

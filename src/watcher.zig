@@ -2994,7 +2994,8 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
 fn indexContentBuffer(explorer: *Explorer, path: []const u8, content: []const u8, skip_trigram: bool) !void {
     const check_len = @min(content.len, 512);
     if (std.mem.indexOfScalar(u8, content[0..check_len], 0) != null) return; // binary
-    const effective_skip_trigram = skip_trigram or (content.len > max_trigram_file_bytes);
+    const effective_skip_trigram = skip_trigram or (content.len > max_trigram_file_bytes) or
+        explorer.trigramCapBlocks(path, trigramFileCap());
     if (effective_skip_trigram) {
         try explorer.indexFileSkipTrigram(path, content);
     } else {
