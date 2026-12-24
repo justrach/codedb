@@ -530,12 +530,6 @@ pub fn coldLoadOrScan(
             });
         }
     } else {
-        const disk_hdr = TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null;
-        const heads_match = blk2: {
-            const a = git_head orelse break :blk2 false;
-            const b = (disk_hdr orelse break :blk2 false).git_head orelse break :blk2 false;
-            break :blk2 std.mem.eql(u8, &a, &b);
-        };
         // Load per-project freq table before scan so pairWeight is project-aware.
         if (index_mod.readFrequencyTable(io, data_dir, allocator) catch null) |ft| {
             freq_table_heap.* = ft;
@@ -561,9 +555,12 @@ pub fn coldLoadOrScan(
         // Only needed for removeFile (incremental re-indexing), not initial scan.
         explorer.word_index.skip_file_words = true;
         if (!needs_word_index) explorer.word_index.enabled = false;
-        // For search: single-pass scan + trigram build (no re-reading files).
-        // For other commands: outline-only scan, trigrams from disk or rebuild.
+        // Keep the single-pass fast path for first cold searches; refreshing
+        // either persisted index also requires a complete new snapshot.
         const is_search = std.mem.eql(u8, cmd, "search");
+        const first_cold_search = is_search and !stale and
+            (TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null) == null and
+            (WordIndex.readDiskHeader(io, data_dir, allocator) catch null) == null;
         // #546: a multi-word query ranks via BM25, which rebuilds the word index
         // from in-memory outlines/contents — the trigram-only fast scan commits
         // neither, so the first-ever cold multi-word search ranked over an empty
@@ -571,11 +568,11 @@ pub fn coldLoadOrScan(
         // (outlines + contents + trigrams); single-token and --regex searches
         // keep the trigram-only fast path.
         const search_skips_outlines = blk: {
-            if (!is_search) break :blk true;
+            if (!first_cold_search) break :blk false;
             const sa = parseSearchArgs(args, cmd_args_start) catch break :blk true;
             break :blk sa.use_regex or std.mem.indexOfScalar(u8, sa.query, ' ') == null;
         };
-        if (is_search and !heads_match) {
+        if (is_search) {
             const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
             if (tmp_tri) |tri| {
                 tri.writeToDisk(io, data_dir, git_head) catch {};
@@ -584,6 +581,12 @@ pub fn coldLoadOrScan(
                 if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
                     explorer.adoptTrigramIndex(.{ .mmap = loaded });
                 }
+            } else if (!first_cold_search) {
+                var empty = TrigramIndex.init(allocator);
+                defer empty.deinit();
+                empty.writeToDisk(io, data_dir, git_head) catch |err| {
+                    std.log.warn("could not persist empty trigram index: {}", .{err});
+                };
             }
         } else {
             try watcher.initialScan(io, store, explorer, abs_root, allocator, true);
@@ -598,19 +601,16 @@ pub fn coldLoadOrScan(
         });
 
         var release_contents_after_cache = false;
-        if (heads_match) {
-            // Verify file count then load trigram from disk via mmap
-            const current_count = @as(u32, @intCast(explorer.outlines.count()));
-            if (disk_hdr == null or current_count != disk_hdr.?.file_count or
-                !explorer.reuseTrigramFromDisk(io, data_dir, allocator))
-            {
-                explorer.rebuildTrigrams() catch {};
-                explorer.trigram_index.writeToDisk(io, data_dir, git_head) catch |err| {
-                    std.log.warn("could not persist trigram index: {}", .{err});
-                };
-            }
-        } else if (!is_search) {
-            // Cold run (non-search): persist word index, then build trigrams
+        if (!needs_word_index) {
+            const word_path = try std.fmt.allocPrint(allocator, "{s}/word.index", .{data_dir});
+            defer allocator.free(word_path);
+            std.Io.Dir.cwd().deleteFile(io, word_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => std.log.warn("could not invalidate stale word index: {}", .{err}),
+            };
+        }
+        if (!is_search) {
+            // Full scan: persist word index, then build trigrams
             // in parallel from the content already cached in Explorer.contents
             // — no second pass over the filesystem.
             if (needs_word_index) {

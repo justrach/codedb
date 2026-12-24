@@ -591,3 +591,39 @@ test "issue-550: parseCoChange builds bounded per-file partner lists" {
     try testing.expectEqual(@as(usize, 1), a_capped.len);
     try testing.expectEqualStrings("src/b.zig", a_capped[0].path);
 }
+
+test "issue-789: git: buildCoChange keys match index paths when root is a repo subdirectory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const repo = try alloc.dupe(u8, buf[0..try tmp.dir.realPathFile(io, ".", &buf)]);
+    const sub = try std.fs.path.join(alloc, &.{ repo, "sub" });
+
+    const git_base = [_][]const u8{ "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/nonexistent" };
+    const init_res = cio.runCapture(.{ .allocator = alloc, .argv = &.{ "git", "init", "-q" }, .cwd = repo }) catch return error.SkipZigTest;
+    if (init_res.term != .Exited or init_res.term.Exited != 0) return error.SkipZigTest;
+
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        const body = try std.fmt.allocPrint(alloc, "const v = {d};\n", .{round});
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.zig", .data = body });
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/b.zig", .data = body });
+        _ = try cio.runCapture(.{ .allocator = alloc, .argv = &(git_base ++ [_][]const u8{ "add", "-A" }), .cwd = repo });
+        const commit = try cio.runCapture(.{ .allocator = alloc, .argv = &(git_base ++ [_][]const u8{ "commit", "-q", "-m", "c" }), .cwd = repo });
+        try testing.expect(commit.term == .Exited and commit.term.Exited == 0);
+    }
+
+    var map = git.buildCoChange(alloc, sub, 500, 32, 8) orelse return error.TestUnexpectedResult;
+    defer git.freeCoChange(&map, alloc);
+    try testing.expect(map.get("sub/a.zig") == null);
+    const partners = map.get("a.zig") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), partners.len);
+    try testing.expectEqualStrings("b.zig", partners[0].path);
+    try testing.expectEqual(@as(u32, 2), partners[0].count);
+}
