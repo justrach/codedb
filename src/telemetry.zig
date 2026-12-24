@@ -67,6 +67,8 @@ pub const Event = struct {
     };
 };
 
+pub var debug_sync_wakeups: usize = 0;
+
 pub const Telemetry = struct {
     ring: [RING_SIZE]Event = undefined,
     head: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -155,6 +157,7 @@ pub const Telemetry = struct {
             while (i < ticks_per_interval) : (i += 1) {
                 if (self.should_stop.load(.acquire)) return;
                 cio.sleepMs(tick_ms);
+                if (builtin.is_test) debug_sync_wakeups += 1;
             }
             if (self.should_stop.load(.acquire)) return;
             self.syncToCloud();

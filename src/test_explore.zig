@@ -4044,3 +4044,78 @@ test "issue-781: explore: Rust lifetime quote breaks findBraceEnd line_end" {
     try testing.expectEqual(@as(u32, 4), first_end);
     try testing.expectEqual(@as(u32, 15), third_end);
 }
+
+test "issue-800: word index rebuild keeps files indexed while it runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+
+    var filler: std.ArrayList(u8) = .empty;
+    defer filler.deinit(testing.allocator);
+    for (0..1500) |_| try filler.appendSlice(testing.allocator, "def fillerword():\n    return fillervalue\n");
+    for (0..24) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "base{d}.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = filler.items });
+        try explorer.indexFile(name, filler.items);
+    }
+    explorer.releaseContents();
+
+    const Rebuild = struct {
+        explorer: *Explorer,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(ctx: *@This()) void {
+            ctx.started.store(true, .release);
+            ctx.explorer.rebuildWordIndex() catch {};
+        }
+    };
+    for (0..12) |attempt| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "late{d}.py", .{attempt});
+        var word_buf: [32]u8 = undefined;
+        const word = try std.fmt.bufPrint(&word_buf, "lateword{c}", .{@as(u8, 'a' + @as(u8, @intCast(attempt)))});
+        var content_buf: [64]u8 = undefined;
+        const content = try std.fmt.bufPrint(&content_buf, "def {s}():\n    return 1\n", .{word});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = content });
+
+        explorer.markWordIndexIncomplete(false);
+        var ctx = Rebuild{ .explorer = &explorer };
+        const thread = try std.Thread.spawn(.{}, Rebuild.run, .{&ctx});
+        while (!ctx.started.load(.acquire)) std.atomic.spinLoopHint();
+        cio.sleepMs(2);
+        try explorer.indexFile(name, content);
+        thread.join();
+
+        try testing.expect(explorer.wordIndexIsComplete());
+        try testing.expect(explorer.word_index.search(word).len > 0);
+    }
+}
+
+test "issue-801: word index rebuild survives an indexed file that can no longer be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+    const kept = "def keptword():\n    return 1\n";
+    const gone = "def goneword():\n    return 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.py", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone.py", .data = gone });
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try explorer.indexFile("kept.py", kept);
+    try explorer.indexFile("gone.py", gone);
+    explorer.releaseContents();
+    explorer.markWordIndexIncomplete(false);
+    try tmp.dir.deleteFile(io, "gone.py");
+
+    try explorer.rebuildWordIndex();
+    try testing.expect(explorer.wordIndexIsComplete());
+    try testing.expect(explorer.word_index.search("keptword").len > 0);
+}

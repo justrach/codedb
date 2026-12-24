@@ -345,6 +345,22 @@ test "issue-60: telemetry disabled path is a no-op" {
     try testing.expect(telem.head.load(.monotonic) == 0);
 }
 
+test "issue-799: telemetry sync thread sleeps through its interval" {
+    telemetry_mod.debug_sync_wakeups = 0;
+    var telem = telemetry_mod.Telemetry{};
+    telem.io = io;
+    telem.sync_interval_seconds = 3600;
+    telem.startSyncThread();
+    defer telem.deinit();
+    try testing.expect(telem.sync_thread != null);
+    cio.sleepMs(1000);
+    var timer = try cio.Timer.start();
+    telem.deinit();
+    try testing.expect(telem.sync_thread == null);
+    try testing.expect(timer.read() < 60 * std.time.ns_per_s);
+    try testing.expect(telemetry_mod.debug_sync_wakeups <= 2);
+}
+
 test "issue-77: mcp index accepts temporary-directory roots that cause pathological cache growth" {
     var tmp_name_buf: [128]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_name_buf, "codedb-issue-77-{d}", .{@as(i64, @intCast(@divTrunc(cio.nanoTimestamp(), 1000)))});
@@ -4954,6 +4970,62 @@ test "OpenWispr: callers excludes Swift declarations, locals, and parameter labe
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:6") != null);
 }
 
+test "issue-802: a snapshot that misses most of the tree is not loaded" {
+    if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/src");
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/src/a.py", .data = "def original():\n    return 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/src/b.py", .data = "def other():\n    return 2\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, "project", &root_buf)];
+    var data_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = data_buf[0..try tmp.dir.realPathFile(io, "data", &data_buf)];
+    const snap_path = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{data_dir});
+    defer testing.allocator.free(snap_path);
+    const git_head = @import("git.zig").getGitHead(root, testing.allocator) catch null;
+
+    {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try watcher.initialScanWithWorkerCount(io, &store, &explorer, root, testing.allocator, false, 1);
+        try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+        try snapshot_mod.writeSnapshot(io, &explorer, root, snap_path, testing.allocator);
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try testing.expect(bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+        try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+    }
+
+    cio.sleepMs(1100);
+    for (0..1200) |i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "project/src/added{d}.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def added():\n    return 3\n" });
+    }
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try testing.expect(!bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+}
+
 const ScratchProject = struct {
     tmp: std.testing.TmpDir,
     home_guard: EnvVarGuard,
@@ -5200,4 +5272,143 @@ test "issue-804: refreshed search preserves trigram coverage beyond the content 
     var paths = std.StringHashMap(void).init(alloc);
     for (hits) |hit| try paths.put(hit.path, {});
     try testing.expectEqual(@as(usize, 3), paths.count());
+}
+
+test "issue-808: a snapshot that cannot load does not make an older snapshot look fresh" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const root = project.root();
+
+    try project.write("project/src/a.py", "def original():\n    return 1\n");
+    try project.scanOnce("tree", &.{});
+    const cached = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{project.data_dir});
+    defer testing.allocator.free(cached);
+    try std.Io.Dir.cwd().setTimestamps(io, cached, .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(0) } });
+    try project.write("project/src/b.py", "def brandnew():\n    return 2\n");
+    {
+        var empty = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer empty.deinit();
+        try empty.setRoot(io, root);
+        const in_root = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{root});
+        defer testing.allocator.free(in_root);
+        try snapshot_mod.writeSnapshot(io, &empty, root, in_root, testing.allocator);
+    }
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try project.scan("tree", &.{}, &store, &explorer);
+    try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+}
+
+test "issue-809: a failed background scan persists no snapshot or trigram index" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const prev_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev_level;
+
+    try project.write("project/src/a.py", "def original():\n    return 1\n");
+    var other_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const other_root = other_buf[0..try project.tmp.dir.realPathFile(io, "home", &other_buf)];
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, project.root());
+    var telem = telemetry_mod.Telemetry.init(io, project.data_dir, testing.allocator, true);
+    defer telem.deinit();
+    var scan_done = std.atomic.Value(bool).init(false);
+    var shutdown = std.atomic.Value(bool).init(false);
+    background_mod.scanBg(io, &store, &explorer, other_root, testing.allocator, &scan_done, &shutdown, project.data_dir, project.root(), &telem, cio.milliTimestamp());
+    try testing.expect(scan_done.load(.acquire));
+
+    try testing.expectError(error.FileNotFound, project.tmp.dir.statFile(io, "project/codedb.snapshot", .{}));
+    const postings = try std.fmt.allocPrint(testing.allocator, "{s}/trigram.postings", .{project.data_dir});
+    defer testing.allocator.free(postings);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, postings, .{}));
+}
+
+test "issue-810: a query rescans when the snapshot it measured cannot be loaded" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |root_is_newest| {
+        var project: ScratchProject = undefined;
+        try project.init();
+        defer project.deinit();
+        const root = project.root();
+        const in_root = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{root});
+        defer testing.allocator.free(in_root);
+        const cached = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{project.data_dir});
+        defer testing.allocator.free(cached);
+        const older = if (root_is_newest) cached else in_root;
+        const newer = if (root_is_newest) in_root else cached;
+        const epoch: std.Io.Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(0) } };
+
+        try project.write("project/src/a.py", "def original():\n    return 1\n");
+        var old_store = Store.init(testing.allocator);
+        defer old_store.deinit();
+        var old_explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer old_explorer.deinit();
+        try project.scan("tree", &.{}, &old_store, &old_explorer);
+        try std.Io.Dir.cwd().setTimestamps(io, cached, epoch);
+
+        try project.write("project/src/b.py", "def brandnew():\n    return 2\n");
+        try project.write("project/src/x.py", "def removed():\n    return 3\n");
+        {
+            var store = Store.init(testing.allocator);
+            defer store.deinit();
+            var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+            defer explorer.deinit();
+            try project.scan("tree", &.{}, &store, &explorer);
+            try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+            try snapshot_mod.writeSnapshot(io, &explorer, root, newer, testing.allocator);
+        }
+        try snapshot_mod.writeSnapshot(io, &old_explorer, root, older, testing.allocator);
+        try std.Io.Dir.cwd().setTimestamps(io, older, epoch);
+        try project.tmp.dir.deleteFile(io, "project/src/x.py");
+
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try project.scan("tree", &.{}, &store, &explorer);
+        try testing.expect(explorer.outlines.contains("src/b.py"));
+    }
+}
+
+test "issue-811: a first search the trigram index cannot narrow still finds its matches" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const queries = [_][]const []const u8{ &.{ "--regex", "[0-9]+" }, &.{ "--regex", "(get|set)Value" }, &.{"17"} };
+    for (queries) |args| {
+        var project: ScratchProject = undefined;
+        try project.init();
+        defer project.deinit();
+        try project.write("project/src/a.py", "def getValue():\n    return 17\n");
+
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try project.scan("search", args, &store, &explorer);
+        const results = if (args.len == 2)
+            try explorer.searchContentRegex(args[1], testing.allocator, 10)
+        else
+            try explorer.searchContent(args[0], testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.path);
+                testing.allocator.free(r.line_text);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+    }
 }
