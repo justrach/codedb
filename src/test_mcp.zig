@@ -5037,12 +5037,12 @@ const ScratchProject = struct {
 
 test "issue-811: a first search the trigram index cannot narrow still finds its matches" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const queries = [_][]const []const u8{ &.{ "--regex", "[0-9]+" }, &.{"17"} };
+    const queries = [_][]const []const u8{ &.{ "--regex", "[0-9]+" }, &.{ "--regex", "(get|set)Value" }, &.{"17"} };
     for (queries) |args| {
         var project: ScratchProject = undefined;
         try project.init();
         defer project.deinit();
-        try project.write("project/src/a.py", "def original():\n    return 17\n");
+        try project.write("project/src/a.py", "def getValue():\n    return 17\n");
 
         var store = Store.init(testing.allocator);
         defer store.deinit();
