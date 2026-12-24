@@ -5171,3 +5171,33 @@ test "issue-804: search rebuilds an existing disk index when its snapshot is mis
     defer refreshed.deinit();
     try testing.expect(refreshed.search("thirdword").len > 0);
 }
+
+test "issue-804: refreshed search preserves trigram coverage beyond the content cache" {
+    if (builtin.os.tag == .windows or gitEnvOverridden()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+
+    try project.write("project/src/a.py", "def old_a():\n    return 1\n");
+    try project.commitAll(alloc);
+    try project.scanOnce("word", &.{"old_a"});
+    try project.write("project/src/a.py", "def prefixneedlepart_a():\n    return 1 # prefixneedlepart\n");
+    try project.write("project/src/b.py", "def prefixneedlepart_b():\n    return 2 # prefixneedlepart\n");
+    try project.write("project/src/c.py", "def prefixneedlepart_c():\n    return 3 # prefixneedlepart\n");
+    try project.commitAll(alloc);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, 1);
+    defer explorer.deinit();
+    try project.scan("search", &.{"needlepart"}, &store, &explorer);
+    try testing.expectEqual(@as(usize, 3), try project.trigramFilesFor("needlepart", alloc));
+    try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+    const hits = try explorer.searchContent("needlepart", alloc, 3);
+    var paths = std.StringHashMap(void).init(alloc);
+    for (hits) |hit| try paths.put(hit.path, {});
+    try testing.expectEqual(@as(usize, 3), paths.count());
+}

@@ -558,7 +558,7 @@ pub fn coldLoadOrScan(
         // Keep the single-pass fast path for first cold searches; refreshing
         // either persisted index also requires a complete new snapshot.
         const is_search = std.mem.eql(u8, cmd, "search");
-        const fast_search = is_search and !stale and
+        const first_cold_search = is_search and !stale and
             (TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null) == null and
             (WordIndex.readDiskHeader(io, data_dir, allocator) catch null) == null;
         // #546: a multi-word query ranks via BM25, which rebuilds the word index
@@ -568,11 +568,11 @@ pub fn coldLoadOrScan(
         // (outlines + contents + trigrams); single-token and --regex searches
         // keep the trigram-only fast path.
         const search_skips_outlines = blk: {
-            if (!is_search) break :blk true;
+            if (!first_cold_search) break :blk false;
             const sa = parseSearchArgs(args, cmd_args_start) catch break :blk true;
             break :blk sa.use_regex or std.mem.indexOfScalar(u8, sa.query, ' ') == null;
         };
-        if (fast_search) {
+        if (is_search) {
             const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
             if (tmp_tri) |tri| {
                 tri.writeToDisk(io, data_dir, git_head) catch {};
@@ -581,6 +581,12 @@ pub fn coldLoadOrScan(
                 if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
                     explorer.adoptTrigramIndex(.{ .mmap = loaded });
                 }
+            } else if (!first_cold_search) {
+                var empty = TrigramIndex.init(allocator);
+                defer empty.deinit();
+                empty.writeToDisk(io, data_dir, git_head) catch |err| {
+                    std.log.warn("could not persist empty trigram index: {}", .{err});
+                };
             }
         } else {
             try watcher.initialScan(io, store, explorer, abs_root, allocator, true);
@@ -603,7 +609,7 @@ pub fn coldLoadOrScan(
                 else => std.log.warn("could not invalidate stale word index: {}", .{err}),
             };
         }
-        if (!fast_search) {
+        if (!is_search) {
             // Full scan: persist word index, then build trigrams
             // in parallel from the content already cached in Explorer.contents
             // — no second pass over the filesystem.

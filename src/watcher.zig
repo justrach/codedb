@@ -1076,7 +1076,7 @@ fn initialScanWorker(io: std.Io, results: *WorkerParsedResults, dir: std.Io.Dir,
         const file = parseInitialScanWorkerEntry(io, results, dir, entry, scratch.allocator());
         if (file) |f| {
             if (results.trigram_shard) |*ts| {
-                if (!f.skip_trigram and f.content.len <= max_trigram_file_bytes) {
+                if (f.content.len <= max_trigram_file_bytes) {
                     ts.indexFile(f.path, f.content) catch {};
                 }
             }
