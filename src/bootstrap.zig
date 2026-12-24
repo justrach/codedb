@@ -29,7 +29,7 @@ const project_file = @import("project_file.zig");
 /// distrusts the tool and reverts to grep/read_file loops, doubling tokens).
 /// A walk+stat of the tree is a few ms and early-exits on the first drifted
 /// file; conservative (returns not-stale) on any IO error.
-fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, current_git_head: ?[40]u8, canonical_root: []const u8, allocator: std.mem.Allocator) bool {
     // Stat the newest available snapshot. The central cache is authoritative
     // for read-only checkouts, while a newer in-repo snapshot remains a valid
     // explicit refresh. This must match loadBestSnapshot's mtime ordering.
@@ -38,10 +38,13 @@ fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, alloc
     for ([_][]const u8{ abs_root, data_dir }) |base| {
         const snap_path = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{base}) catch return false;
         defer allocator.free(snap_path);
-        if (std.Io.Dir.cwd().statFile(io, snap_path, .{})) |st| {
-            if (!found or st.mtime.nanoseconds > snap_stat.mtime.nanoseconds) snap_stat = st;
-            found = true;
-        } else |_| {}
+        var file = std.Io.Dir.cwd().openFile(io, snap_path, .{ .allow_directory = false, .follow_symlinks = false }) catch continue;
+        project_file.prepareNoFollowFile(&file);
+        defer file.close(io);
+        if (!snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) continue;
+        const st = file.stat(io) catch continue;
+        if (!found or st.mtime.nanoseconds > snap_stat.mtime.nanoseconds) snap_stat = st;
+        found = true;
     }
     if (!found) return false;
     var dir = std.Io.Dir.cwd().openDir(io, abs_root, .{ .iterate = true }) catch return false;
@@ -559,7 +562,7 @@ pub fn coldLoadOrScan(
     // CODEDB_NO_AUTO_REFRESH=1 pins the old load-only behavior.
     const stale = cliIsQueryCmd(cmd) and
         cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null and
-        snapshotIsStale(io, abs_root, data_dir, allocator);
+        snapshotIsStale(io, abs_root, data_dir, git_head, explorer.root_path orelse abs_root, allocator);
 
     // semantic-index embeds source bytes and persists their content identity;
     // it must never inherit a snapshot that can lag the live worktree.
