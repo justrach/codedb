@@ -594,6 +594,9 @@ test "issue-550: parseCoChange builds bounded per-file partner lists" {
 
 test "issue-789: git: buildCoChange keys match index paths when root is a repo subdirectory" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR" }) |name| {
+        if (cio.posixGetenv(name) != null) return error.SkipZigTest;
+    }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
