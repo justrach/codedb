@@ -1879,6 +1879,7 @@ pub const Explorer = struct {
     word_index_building: bool = false,
     word_index_dirty: std.StringHashMapUnmanaged(void) = .empty,
     word_index_dirty_lost: bool = false,
+    trigram_disk_reuse_blocked: bool = false,
     mu: cio.RwLock = .{},
     /// Per-file call-graph centrality (PageRank by default, or in-degree when
     /// CODEDB_IN_DEGREE_CENTRALITY is set). Built lazily, used as an additive
@@ -2951,6 +2952,7 @@ pub const Explorer = struct {
     /// can leave a newer sidecar with paths outside the restored project.
     /// Never prune the snapshot's fallback scan set using such a sidecar.
     pub fn reuseTrigramFromDisk(self: *Explorer, io: std.Io, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+        if (self.trigram_disk_reuse_blocked) return false;
         var loaded: AnyTrigramIndex = if (idx.MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |base|
             .{ .mmap = base }
         else blk: {

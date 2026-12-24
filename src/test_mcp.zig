@@ -5012,8 +5012,55 @@ test "issue-802: a snapshot that misses most of the tree is not loaded" {
     cio.sleepMs(1100);
     for (0..1200) |i| {
         var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "project/src/{s}{d}.{s}", .{
+            if (i < 100) "few" else "asset",
+            i,
+            if (i < 100) "py" else "png",
+        });
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def few():\n    return 3\n" });
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try testing.expect(bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+        try testing.expect(!explorer.trigram_disk_reuse_blocked);
+    }
+
+    for (0..1200) |i| {
+        var name_buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "project/src/added{d}.py", .{i});
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def added():\n    return 3\n" });
+    }
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/c.py", .data = "def elsewhere():\n    return 4\n" });
+    {
+        var other_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const other = other_buf[0..try tmp.dir.realPathFile(io, "other", &other_buf)];
+        const foreign_path = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{root});
+        defer testing.allocator.free(foreign_path);
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, other);
+        try watcher.initialScanWithWorkerCount(io, &store, &explorer, other, testing.allocator, false, 1);
+        try snapshot_mod.writeSnapshot(io, &explorer, other, foreign_path, testing.allocator);
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try testing.expect(!bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+        try testing.expect(explorer.trigram_disk_reuse_blocked);
     }
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -5023,7 +5070,8 @@ test "issue-802: a snapshot that misses most of the tree is not loaded" {
     var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer.deinit();
     try explorer.setRoot(io, root);
-    try testing.expect(!bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+    try testing.expect(bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+    try testing.expect(!explorer.trigram_disk_reuse_blocked);
 }
 
 const ScratchProject = struct {

@@ -611,7 +611,7 @@ pub fn readSectionBytes(io: std.Io, path: []const u8, section_id: SectionId, all
     return readSectionBytesFromFile(io, file, section_id, allocator);
 }
 
-fn readSectionBytesFromFile(io: std.Io, file: std.Io.File, section_id: SectionId, allocator: std.mem.Allocator) !?[]u8 {
+pub fn readSectionBytesFromFile(io: std.Io, file: std.Io.File, section_id: SectionId, allocator: std.mem.Allocator) !?[]u8 {
     var sections = try readSectionsFromFile(io, file, allocator) orelse return null;
     defer sections.deinit();
 
@@ -1588,7 +1588,7 @@ fn parseJsonU32(json: []const u8, key: []const u8) ?u32 {
     return if (val <= std.math.maxInt(u32)) @intCast(val) else null;
 }
 
-fn parseJsonU64(json: []const u8, key: []const u8) ?u64 {
+pub fn parseJsonU64(json: []const u8, key: []const u8) ?u64 {
     var i: usize = 0;
     while (i + key.len + 2 <= json.len) : (i += 1) {
         if (json[i] == '"' and
@@ -1722,7 +1722,7 @@ pub fn writeReindexSnapshots(
     return true;
 }
 
-fn writePrivateFileAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u8, allocator: std.mem.Allocator) !void {
+pub fn writePrivateFileAtomic(io: std.Io, dir: std.Io.Dir, name: []const u8, data: []const u8, allocator: std.mem.Allocator) !void {
     const tmp = try std.fmt.allocPrint(allocator, "{s}.{x}.tmp", .{ name, cio.randU64() });
     defer allocator.free(tmp);
     errdefer dir.deleteFile(io, tmp) catch {};

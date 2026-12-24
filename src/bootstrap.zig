@@ -101,6 +101,61 @@ fn snapshotFileMtime(io: std.Io, file: std.Io.File) ?i128 {
     return stat.mtime.nanoseconds;
 }
 
+const snapshot_drift_min: usize = 512;
+const snapshot_drift_max: usize = 4096;
+const snapshot_drift_marker = "drift.rescan";
+
+fn snapshotDriftExceedsLimit(io: std.Io, root_dir: std.Io.Dir, snap_mtime: i128, allocator: std.mem.Allocator) bool {
+    var dir = root_dir.openDir(io, ".", .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var walker = watcher.FilteredWalker.init(io, dir, allocator) catch return false;
+    defer walker.deinit();
+    const now_ns = @as(i128, cio.milliTimestamp()) * std.time.ns_per_ms;
+    var total: usize = 0;
+    var drifted: usize = 0;
+    while (walker.next() catch return false) |entry| {
+        if (watcher.shouldSkipFile(entry.path) or entry.size > watcher.max_indexed_file_bytes) continue;
+        total += 1;
+        if (entry.mtime > snap_mtime and entry.mtime <= now_ns) {
+            drifted += 1;
+            if (drifted > snapshot_drift_max) return true;
+        }
+    }
+    return drifted > std.math.clamp(total / 4, snapshot_drift_min, snapshot_drift_max);
+}
+
+fn snapshotCanLoad(io: std.Io, file: std.Io.File, current_git_head: ?[40]u8, canonical_root: []const u8, allocator: std.mem.Allocator) bool {
+    if (snapshot_mod.readSnapshotGitHeadFromFile(io, file)) |snap_head| {
+        const cur_head = current_git_head orelse return false;
+        if (!std.mem.eql(u8, &snap_head, &cur_head)) return false;
+    } else if (current_git_head != null) return false;
+    const meta = (snapshot_mod.readSectionBytesFromFile(io, file, .meta, allocator) catch return false) orelse return false;
+    defer allocator.free(meta);
+    const root_hash = snapshot_mod.parseJsonU64(meta, "root_hash") orelse return false;
+    if (root_hash != std.hash.Wyhash.hash(0, canonical_root)) return false;
+    return (snapshot_mod.parseJsonU64(meta, "file_count") orelse 1) != 0;
+}
+
+fn snapshotDriftRescanNoted(io: std.Io, dir: std.Io.Dir, snap_mtime: i128) bool {
+    const file = dir.openFile(io, snapshot_drift_marker, .{
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch return false;
+    defer file.close(io);
+    var buf: [48]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return false;
+    const noted = std.fmt.parseInt(i128, buf[0..n], 10) catch return false;
+    return noted == snap_mtime;
+}
+
+fn noteSnapshotDriftRescan(io: std.Io, dir: std.Io.Dir, snap_mtime: i128, allocator: std.mem.Allocator) bool {
+    var buf: [48]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{snap_mtime}) catch return false;
+    snapshot_mod.writePrivateFileAtomic(io, dir, snapshot_drift_marker, text, allocator) catch return false;
+    return true;
+}
+
 pub fn loadBestSnapshot(
     io: std.Io,
     explorer: *Explorer,
@@ -109,6 +164,19 @@ pub fn loadBestSnapshot(
     data_dir: []const u8,
     current_git_head: ?[40]u8,
     allocator: std.mem.Allocator,
+) bool {
+    return loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, current_git_head, allocator, true);
+}
+
+fn loadBestSnapshotChecked(
+    io: std.Io,
+    explorer: *Explorer,
+    store: *Store,
+    abs_root: []const u8,
+    data_dir: []const u8,
+    current_git_head: ?[40]u8,
+    allocator: std.mem.Allocator,
+    check_drift: bool,
 ) bool {
     const root_dir = explorer.root_dir orelse return false;
     const canonical_root = explorer.root_path orelse return false;
@@ -135,6 +203,19 @@ pub fn loadBestSnapshot(
     const root_mtime = if (root_snapshot) |file| snapshotFileMtime(io, file) else null;
     const central_mtime = if (central_snapshot) |file| snapshotFileMtime(io, file) else null;
     const central_first = central_mtime != null and (root_mtime == null or central_mtime.? > root_mtime.?);
+    if (check_drift and cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null) drift: {
+        const marker_dir = central_dir orelse break :drift;
+        const central_ok = if (central_snapshot) |file| snapshotCanLoad(io, file, current_git_head, canonical_root, allocator) else false;
+        const root_ok = if (root_snapshot) |file| snapshotCanLoad(io, file, current_git_head, canonical_root, allocator) else false;
+        if (!central_ok and !root_ok) break :drift;
+        const use_central = central_ok and (central_first or !root_ok);
+        const snap_mtime = (if (use_central) central_mtime else root_mtime) orelse break :drift;
+        if (snapshotDriftRescanNoted(io, marker_dir, snap_mtime)) break :drift;
+        if (!snapshotDriftExceedsLimit(io, root_dir, snap_mtime, allocator)) break :drift;
+        if (!noteSnapshotDriftRescan(io, marker_dir, snap_mtime, allocator)) break :drift;
+        explorer.trigram_disk_reuse_blocked = true;
+        return false;
+    }
     if (central_first) {
         if (central_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
@@ -484,7 +565,7 @@ pub fn coldLoadOrScan(
     // it must never inherit a snapshot that can lag the live worktree.
     const force_rescan = commandForcesRescan(cmd);
     const snapshot_t0 = cio.nanoTimestamp();
-    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshot(io, explorer, store, abs_root, data_dir, git_head, allocator);
+    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, git_head, allocator, false);
     const snapshot_elapsed = cio.nanoTimestamp() - snapshot_t0;
 
     // The word index powers codedb_word and BM25 ranked search. It must be

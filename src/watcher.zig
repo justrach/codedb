@@ -214,7 +214,7 @@ const WorkerParsedResults = struct {
 /// to 1MB also get trigram coverage; 1MB..this cap get outline+word but skip
 /// trigram (see effective_skip_trigram); past this cap the file is skipped.
 /// Was 512KB, which silently dropped 512KB-1MB source files entirely.
-const max_indexed_file_bytes = 2 * 1024 * 1024;
+pub const max_indexed_file_bytes = 2 * 1024 * 1024;
 
 /// #635: byte threshold for the trigram index. Files up to this size get trigram
 /// coverage; larger files (up to max_indexed_file_bytes) still get outline+word
@@ -502,6 +502,7 @@ pub const FilteredWalker = struct {
     pub const Entry = struct {
         path: []const u8, // relative path — valid until next call to next()
         size: u64,
+        mtime: i128 = 0,
     };
 
     pub fn init(io: std.Io, root: std.Io.Dir, allocator: std.mem.Allocator) !FilteredWalker {
@@ -774,7 +775,7 @@ pub const FilteredWalker = struct {
                     self.name_buffer.shrinkRetainingCapacity(self.dir_prefix_len);
                     continue;
                 }
-                return .{ .path = self.name_buffer.items, .size = stable_stat.size };
+                return .{ .path = self.name_buffer.items, .size = stable_stat.size, .mtime = stable_stat.mtime.nanoseconds };
             } else {
                 // Directory exhausted — pop and restore parent prefix
                 if (self.stack.items.len > 1) {
@@ -3598,7 +3599,7 @@ fn isCodedbSnapshotArtifact(path: []const u8) bool {
         (std.mem.startsWith(u8, base, "codedb.snapshot.") and std.mem.endsWith(u8, base, ".tmp"));
 }
 
-fn shouldSkipFile(path: []const u8) bool {
+pub fn shouldSkipFile(path: []const u8) bool {
     if (isCodedbSnapshotArtifact(path)) return true;
     for (skip_extensions) |ext| {
         if (std.mem.endsWith(u8, path, ext)) return true;

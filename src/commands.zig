@@ -567,10 +567,10 @@ pub fn runMcp(ctx: *RunCtx) !void {
     mcp_server.run(io, allocator, store, explorer, &agents, abs_root, cfg.max_cached, &telem, maybe_deferred, &shutdown);
 
     shutdown.store(true, .release);
+    watch_thread.join();
     if (scan_thread) |st| st.join();
     if (maybe_deferred) |d| {
         if (d.scan_thread) |st| st.join();
     }
-    watch_thread.join();
     idle_thread.join();
 }
