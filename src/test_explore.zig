@@ -4119,3 +4119,89 @@ test "issue-801: word index rebuild survives an indexed file that can no longer 
     try testing.expect(explorer.wordIndexIsComplete());
     try testing.expect(explorer.word_index.search("keptword").len > 0);
 }
+
+test "word index rebuild replays changes made while it runs" {
+    const Hook = struct {
+        var extra: usize = 0;
+        fn run(ex: *Explorer) void {
+            ex.indexFile("late.py", "def lateword():\n    return 4\n") catch {};
+            ex.indexFile("changed.py", "def newword():\n    return 5\n") catch {};
+            ex.removeFile("gone.py");
+            for (0..extra) |i| {
+                var name_buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&name_buf, "bulk{d}.py", .{i}) catch return;
+                ex.indexFile(name, "def bulkword():\n    return 6\n") catch {};
+            }
+        }
+    };
+    explore.debug_word_index_rebuild_hook = Hook.run;
+    defer explore.debug_word_index_rebuild_hook = null;
+
+    for ([_]usize{ 0, 80 }) |extra| {
+        Hook.extra = extra;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+
+        const fixtures = [_][2][]const u8{
+            .{ "stay.py", "def stayword():\n    return 1\n" },
+            .{ "changed.py", "def oldword():\n    return 2\n" },
+            .{ "gone.py", "def goneword():\n    return 3\n" },
+        };
+        for (fixtures) |fixture| {
+            try tmp.dir.writeFile(io, .{ .sub_path = fixture[0], .data = fixture[1] });
+            try explorer.indexFile(fixture[0], fixture[1]);
+        }
+        explorer.releaseContents();
+        explorer.markWordIndexIncomplete(false);
+
+        try explorer.rebuildWordIndex();
+        try testing.expect(explorer.wordIndexIsComplete());
+        try testing.expect(explorer.word_index.search("stayword").len > 0);
+        try testing.expect(explorer.word_index.search("lateword").len > 0);
+        try testing.expect(explorer.word_index.search("newword").len > 0);
+        try testing.expectEqual(@as(usize, 0), explorer.word_index.search("oldword").len);
+        try testing.expectEqual(@as(usize, 0), explorer.word_index.search("goneword").len);
+        try testing.expectEqual(extra, explorer.word_index.search("bulkword").len);
+    }
+}
+
+test "word index rebuild indexes a file that became readable again while it ran" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+    const kept = "def keptword():\n    return 1\n";
+    const back = "def backword():\n    return 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.py", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "back.py", .data = back });
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try explorer.indexFile("kept.py", kept);
+    try explorer.indexFile("back.py", back);
+    explorer.releaseContents();
+    explorer.markWordIndexIncomplete(false);
+    try tmp.dir.deleteFile(io, "back.py");
+
+    const Hook = struct {
+        var dir: std.Io.Dir = undefined;
+        fn run(_: *Explorer) void {
+            dir.writeFile(io, .{ .sub_path = "back.py", .data = "def backword():\n    return 2\n" }) catch {};
+        }
+    };
+    Hook.dir = tmp.dir;
+    explore.debug_word_index_rebuild_hook = Hook.run;
+    defer explore.debug_word_index_rebuild_hook = null;
+
+    try explorer.rebuildWordIndex();
+    try testing.expect(explorer.wordIndexIsComplete());
+    try testing.expect(explorer.word_index.search("keptword").len > 0);
+    try testing.expect(explorer.word_index.search("backword").len > 0);
+}
