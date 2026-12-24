@@ -92,6 +92,7 @@ pub const Telemetry = struct {
     sync_thread: ?std.Thread = null,
     /// Signals the background sync thread to exit. Set on deinit.
     should_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop_event: std.Io.Event = .unset,
     /// How often the background thread syncs to cloud (seconds). 30s
     /// matches the previous per-10-calls cadence on typical workloads
     /// without ever blocking a tool response.
@@ -124,6 +125,7 @@ pub const Telemetry = struct {
         // touching shared state (file, write_offset) below.
         self.should_stop.store(true, .release);
         if (self.sync_thread) |th| {
+            self.stop_event.set(self.io);
             th.join();
             self.sync_thread = null;
         }
@@ -147,19 +149,22 @@ pub const Telemetry = struct {
     }
 
     /// Background loop: every `sync_interval_seconds`, call syncToCloud.
-    /// Checks should_stop every 100ms so shutdown is responsive (<=100ms
-    /// shutdown latency rather than waiting out a full interval).
+    /// Blocks on stop_event between syncs, so an idle server is not woken
+    /// to poll should_stop and deinit still stops the thread at once.
     fn syncThreadFn(self: *Telemetry) void {
         const tick_ms: u64 = 100;
-        const ticks_per_interval: u64 = self.sync_interval_seconds * 1000 / tick_ms;
+        const interval_ns: u64 = self.sync_interval_seconds * std.time.ns_per_s;
         while (!self.should_stop.load(.acquire)) {
-            var i: u64 = 0;
-            while (i < ticks_per_interval) : (i += 1) {
+            var timer = cio.Timer.start() catch return;
+            while (true) {
                 if (self.should_stop.load(.acquire)) return;
-                cio.sleepMs(tick_ms);
+                const elapsed = timer.read();
+                if (elapsed >= interval_ns) break;
+                self.stop_event.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(interval_ns - elapsed), .clock = .awake } }) catch {};
                 if (builtin.is_test) debug_sync_wakeups += 1;
+                if (self.should_stop.load(.acquire)) return;
+                if (timer.read() < interval_ns) cio.sleepMs(tick_ms);
             }
-            if (self.should_stop.load(.acquire)) return;
             self.syncToCloud();
         }
     }

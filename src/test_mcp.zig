@@ -353,6 +353,9 @@ test "issue-799: telemetry sync thread sleeps through its interval" {
     telem.startSyncThread();
     defer telem.deinit();
     try testing.expect(telem.sync_thread != null);
+    var waits: usize = 0;
+    while (@atomicLoad(std.Io.Event, &telem.stop_event, .acquire) != .waiting and waits < 600) : (waits += 1) cio.sleepMs(100);
+    try testing.expect(waits < 600);
     cio.sleepMs(1000);
     var timer = try cio.Timer.start();
     telem.deinit();
