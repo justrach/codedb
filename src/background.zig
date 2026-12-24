@@ -34,20 +34,10 @@ pub fn reapLoop(agents: *AgentRegistry, shutdown: *std.atomic.Value(bool)) void 
 
 pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, allocator: std.mem.Allocator, scan_done: *std.atomic.Value(bool), shutdown: *std.atomic.Value(bool), data_dir: []const u8, abs_root: []const u8, telem: *telemetry.Telemetry, startup_t0: i64) void {
     const git_head = git_mod.getGitHead(root, allocator) catch null;
-    const disk_hdr = TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null;
-    const heads_match = blk: {
-        const a = git_head orelse break :blk false;
-        const b = (disk_hdr orelse break :blk false).git_head orelse break :blk false;
-        break :blk std.mem.eql(u8, &a, &b);
-    };
-
     mcp_server.setScanState(.walking);
     // Always skip per-file trigram indexing during the walk — trigrams are
     // built afterward in one parallel pass over the populated ContentCache
-    // (mirrors the CLI cold-index path in bootstrap.zig). Previously this
-    // passed `heads_match`, which meant a genuinely cold scan (no disk
-    // index at all, heads_match=false) built trigrams file-by-file, single
-    // threaded, inline in the commit loop below.
+    // (mirrors the CLI cold-index path in bootstrap.zig).
     // Bulk word indexing follows the CLI path too: worker-local shards avoid
     // tokenizing every file on the serial commit spine. initialScan restores
     // incremental file-word tracking before it returns.
@@ -72,48 +62,6 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
     }
     mcp_server.setScanState(.indexing);
     if (initial_scan_ok) persistWordIndexToDisk(io, explorer, data_dir, git_head);
-
-    if (heads_match and initial_scan_ok) {
-        const current_count = blk: {
-            explorer.mu.lockShared();
-            defer explorer.mu.unlockShared();
-            break :blk @as(u32, @intCast(explorer.outlines.count()));
-        };
-        if (disk_hdr != null and current_count == disk_hdr.?.file_count and
-            explorer.reuseTrigramFromDisk(io, data_dir, allocator))
-        {
-            if (shutdown.load(.acquire)) {
-                scan_done.store(true, .release);
-                mcp_server.setScanState(.ready);
-                return;
-            }
-            telem.recordCodebaseStats(explorer, @intCast(@max(cio.milliTimestamp() - startup_t0, 0)));
-            const snap_path_1 = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{abs_root}) catch null;
-            defer if (snap_path_1) |p| allocator.free(p);
-            snapshot_mod.writeSnapshotDual(io, explorer, abs_root, snap_path_1 orelse "codedb.snapshot", allocator) catch |err| {
-                std.log.warn("could not auto-write snapshot: {}", .{err});
-            };
-            const fc = blk: {
-                explorer.mu.lockShared();
-                defer explorer.mu.unlockShared();
-                break :blk explorer.outlines.count();
-            };
-            if (fc > 1000 or cio.posixGetenv("CODEDB_LOW_MEMORY") != null) {
-                explorer.releaseContents();
-                explorer.releaseSecondaryIndexes();
-            }
-            // Shrink index allocations to reclaim ArrayList over-allocation
-            explorer.mu.lock();
-            if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
-            explorer.word_index.shrinkAllocations();
-            explorer.mu.unlock();
-            scan_done.store(true, .release);
-            mcp_server.setScanState(.ready);
-            return;
-        }
-        // No reusable disk index (stale/missing/count mismatch) — fall
-        // through to the parallel trigram build below, same as a cold scan.
-    }
 
     // Phase gate: bail before trigram build if shutting down
     if (shutdown.load(.acquire)) {
