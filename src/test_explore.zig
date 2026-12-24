@@ -556,6 +556,31 @@ test "issue-685: document graph tracks incremental targets updates removals and 
     try testing.expectEqual(@as(usize, 0), explorer.document_graph.getForwardDeps("docs/a.md").?.len);
 }
 
+test "issue-790: markdown_graph: shorter inner fence does not close a longer code fence" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("docs/b.md", "b\n");
+    try explorer.indexFile("docs/c.md", "c\n");
+    try explorer.indexFile("docs/a.md", "````md\n```\n[B](b.md)\n```\n````\n[C](c.md)\n");
+
+    const links = explorer.document_graph.getForwardDeps("docs/a.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), links.len);
+    try testing.expectEqualStrings("docs/c.md", links[0]);
+
+    try explorer.indexFile("docs/e.md", "e\n");
+    try explorer.indexFile("docs/d.md", "```\n~~~\n[B](b.md)\n```zig\n[B](b.md)\n```\n[C](c.md)\n```\n[B](b.md)\n```\n[E](e.md)\n");
+    const guarded = explorer.document_graph.getForwardDeps("docs/d.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), guarded.len);
+    try testing.expectEqualStrings("docs/c.md", guarded[0]);
+    try testing.expectEqualStrings("docs/e.md", guarded[1]);
+
+    try explorer.indexFile("docs/f.md", "1. step\n\n    ```sh\n    [B](b.md)\n    ```\n[C](c.md)\n");
+    const listed = explorer.document_graph.getForwardDeps("docs/f.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("docs/c.md", listed[0]);
+}
+
 test "issue-685: dense document traversal is capped at 64 results" {
     var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer.deinit();

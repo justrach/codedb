@@ -232,11 +232,17 @@ fn findClosingParen(line: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn fenceMarker(line: []const u8) ?u8 {
+const Fence = struct { char: u8, len: usize, has_info: bool };
+
+fn fenceMarker(line: []const u8) ?Fence {
     const trimmed = std.mem.trimStart(u8, line, " \t");
     if (trimmed.len < 3) return null;
-    if ((trimmed[0] == '`' or trimmed[0] == '~') and trimmed[1] == trimmed[0] and trimmed[2] == trimmed[0]) return trimmed[0];
-    return null;
+    if (trimmed[0] != '`' and trimmed[0] != '~') return null;
+    var len: usize = 1;
+    while (len < trimmed.len and trimmed[len] == trimmed[0]) len += 1;
+    if (len < 3) return null;
+    const rest = std.mem.trim(u8, trimmed[len..], " \t\r");
+    return .{ .char = trimmed[0], .len = len, .has_info = rest.len > 0 };
 }
 
 /// Extract normalized project-relative Markdown document links. Malformed
@@ -249,14 +255,14 @@ pub fn extract(allocator: std.mem.Allocator, source_path: []const u8, content: [
         links.deinit(allocator);
     }
 
-    var active_fence: ?u8 = null;
+    var active_fence: ?Fence = null;
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
         if (fenceMarker(line)) |marker| {
-            if (active_fence == null) {
+            if (active_fence) |open| {
+                if (marker.char == open.char and marker.len >= open.len and !marker.has_info) active_fence = null;
+            } else {
                 active_fence = marker;
-            } else if (active_fence.? == marker) {
-                active_fence = null;
             }
             continue;
         }
