@@ -156,6 +156,10 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
         explorer.releaseContents();
         explorer.releaseSecondaryIndexes();
     }
+    explorer.mu.lock();
+    if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
+    explorer.word_index.shrinkAllocations();
+    explorer.mu.unlock();
     scan_done.store(true, .release);
     mcp_server.setScanState(.ready);
 }
@@ -245,6 +249,7 @@ pub fn watcherDeferredLoop(ctx: *mcp_server.DeferredScan) void {
         if (fallback_attempted and elapsed >= give_up_after_ms and !ctx.triggered.load(.acquire)) {
             std.log.warn("codedb mcp: no indexable root found after {d}ms — exiting deferred mode with empty index. set CODEDB_ROOT or pass `codedb <path> mcp` to fix.", .{give_up_after_ms});
             ctx.scan_done.store(true, .release);
+            ctx.explorer.finishStartupReconcile();
             return;
         }
     }

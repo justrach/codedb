@@ -332,6 +332,12 @@ const WarmupCtx = struct {
     shutdown: *std.atomic.Value(bool),
 };
 
+fn indexedFileCount(explorer: *Explorer) usize {
+    explorer.mu.lockShared();
+    defer explorer.mu.unlockShared();
+    return explorer.outlines.count();
+}
+
 fn warmupThreadMain(ctx: *WarmupCtx) void {
     const allocator = ctx.allocator;
     defer {
@@ -355,10 +361,18 @@ fn warmupThreadMain(ctx: *WarmupCtx) void {
     // the first codedb_word/search call, and persist a rebuild so the NEXT
     // process start mmap-loads it.
     const git_head = git_mod.getGitHead(ctx.abs_root, allocator) catch null;
+    const snapshot_files: ?usize = if (ctx.explorer.wordIndexCanLoadFromDisk()) indexedFileCount(ctx.explorer) else null;
     loadWordIndexFromDiskIfPresent(ctx.io, ctx.explorer, ctx.data_dir, git_head, allocator);
     if (!ctx.explorer.wordIndexIsComplete()) {
+        while (ctx.explorer.startupReconcilePending() and waited_ms < 120_000) {
+            if (ctx.shutdown.load(.acquire)) return;
+            cio.sleepMs(50);
+            waited_ms += 50;
+        }
+        if (ctx.shutdown.load(.acquire)) return;
         ctx.explorer.rebuildWordIndex() catch {};
-        if (ctx.explorer.wordIndexIsComplete()) {
+        const adoptable = if (snapshot_files) |count| count == indexedFileCount(ctx.explorer) else false;
+        if (adoptable and ctx.explorer.wordIndexIsComplete()) {
             persistWordIndexToDisk(ctx.io, ctx.explorer, ctx.data_dir, git_head);
             @import("cache_budget.zig").enforce(ctx.io, std.hash.Wyhash.hash(0, ctx.abs_root), allocator);
         }
@@ -453,8 +467,10 @@ pub fn compactMcpReadyMemory(
     explorer.releaseSecondaryIndexes();
 
     // Shrink index allocations to reclaim ArrayList over-allocation.
+    explorer.mu.lock();
     if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
     explorer.word_index.shrinkAllocations();
+    explorer.mu.unlock();
 }
 
 pub fn persistWordIndexToDisk(io: std.Io, explorer: *Explorer, data_dir: []const u8, git_head: ?[40]u8) void {
