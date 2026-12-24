@@ -105,6 +105,8 @@ pub var debug_directory_opens: usize = 0;
 pub var debug_content_reads: usize = 0;
 const recursive_probe_files_per_tick: usize = 64;
 const recursive_audit_interval_ns: u64 = 60 * std.time.ns_per_s;
+const recursive_idle_wait_ms: u64 = 2000;
+const recursive_wait_slice_ms: u64 = 1000;
 
 fn parentRel(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
@@ -2619,6 +2621,47 @@ fn addRecursiveProbePaths(known: *const FileMap, cursor: *usize, dirty: *DirtySe
     cursor.* = (start + limit) % count;
 }
 
+fn probeKnownFiles(
+    io: std.Io,
+    store: *Store,
+    explorer: *Explorer,
+    queue: *EventQueue,
+    known: *FileMap,
+    dirs: *DirMap,
+    root: []const u8,
+    persistent: std.mem.Allocator,
+    tmp: std.mem.Allocator,
+    cursor: *usize,
+) !void {
+    const dir = explorer.root_dir orelse return error.ProjectRootUnavailable;
+    var selected = DirtySet.init(tmp);
+    defer selected.deinit();
+    try addRecursiveProbePaths(known, cursor, &selected);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_root = root_buf[0..try dir.realPathFile(io, ".", &root_buf)];
+    var content_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer content_arena.deinit();
+    var unverified = DirtySet.init(tmp);
+    defer unverified.deinit();
+    var it = selected.keyIterator();
+    while (it.next()) |path| {
+        const entry = dir.statFile(io, path.*, .{ .follow_symlinks = false }) catch {
+            try unverified.put(path.*, {});
+            continue;
+        };
+        if (entry.kind != .file) {
+            try unverified.put(path.*, {});
+            continue;
+        }
+        const stat = project_file.statNoFollowAtRoot(io, dir, real_root, path.*) catch {
+            try unverified.put(path.*, {});
+            continue;
+        };
+        try applyKnownFile(io, store, explorer, queue, known, dir, path.*, path.*, stat, true, &content_arena, real_root);
+    }
+    try incrementalDiffEvents(io, store, explorer, queue, known, dirs, root, persistent, tmp, &unverified);
+}
+
 // This is the recursive stream's scheduled dispatch path, not the fallback
 // watcher's two-second full-tree polling path. Verify a bounded slice of
 // content for same-metadata rewrites; audit all directory metadata less often
@@ -2638,10 +2681,7 @@ fn runRecursiveScheduled(
     cursor: *usize,
 ) !void {
     if (probe_due and known.count() > 0) {
-        var probe_dirty = DirtySet.init(tmp);
-        defer probe_dirty.deinit();
-        try addRecursiveProbePaths(known, cursor, &probe_dirty);
-        try incrementalDiffEvents(io, store, explorer, queue, known, dirs, root, persistent, tmp, &probe_dirty);
+        try probeKnownFiles(io, store, explorer, queue, known, dirs, root, persistent, tmp, cursor);
     }
     if (audit_due) {
         var audit_dirty = DirtySet.init(tmp);
@@ -2769,8 +2809,8 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
         var dirty = DirtySet.init(wait_arena.allocator());
 
         if (recursive) |stream| {
-            var attempts: usize = 0;
-            while (attempts < 20) : (attempts += 1) {
+            var waited = cio.Timer.start() catch unreachable;
+            while (true) {
                 const state = stream.drain(&dirty);
                 if (state.fallback) {
                     stream.destroy();
@@ -2792,7 +2832,9 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
                     break;
                 }
                 if (dirty.count() > 0 or shutdown.load(.acquire)) break;
-                cio.sleepMs(100);
+                const waited_ms = waited.read() / std.time.ns_per_ms;
+                if (waited_ms >= recursive_idle_wait_ms) break;
+                stream.wait(@min(recursive_idle_wait_ms - waited_ms, recursive_wait_slice_ms));
             }
             // File-level events identify excluded activity precisely. Policy
             // files remain eligible, and loss flags above still force audits.
@@ -2879,11 +2921,12 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
                 _ = store.recordSnapshot(entry.path, entry.size, 0) catch {};
                 file_count += 1;
                 const effective_skip = file_count > max_trigram_files;
-                indexFileContent(io, explorer, dir, entry.path, backing, effective_skip) catch {};
+                const hash = hashAndIndexFileAt(io, explorer, dir, entry.path, entry.path, entry.size, effective_skip);
+                _ = store.refineLatestSnapshotHash(entry.path, entry.size, hash);
                 const stat = project_file.statNoFollow(io, dir, entry.path) catch continue;
                 const mtime: i64 = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms));
                 const duped = backing.dupe(u8, entry.path) catch continue;
-                known.put(duped, .{ .mtime = mtime, .size = entry.size, .hash = 0, .seen = false }) catch backing.free(duped);
+                known.put(duped, .{ .mtime = mtime, .size = entry.size, .hash = hash, .seen = false }) catch backing.free(duped);
             }
             armAndCloseGap(io, &watch, stable_root, store, explorer, queue, &known, &dirs, root, backing);
             if (recursive != null) watch.reset(io);
@@ -2968,13 +3011,17 @@ fn indexContentBuffer(explorer: *Explorer, path: []const u8, content: []const u8
 /// hashed but not indexed, matching the prior hash-then-index split behavior.
 /// `size` is the caller's already-stat'd size, so there is no extra stat here.
 fn hashAndIndexFile(io: std.Io, explorer: *Explorer, dir: std.Io.Dir, path: []const u8, size: u64) u64 {
-    if (shouldSkipFile(path)) return 0;
+    return hashAndIndexFileAt(io, explorer, dir, path, path, size, false);
+}
+
+fn hashAndIndexFileAt(io: std.Io, explorer: *Explorer, dir: std.Io.Dir, read_path: []const u8, logical_path: []const u8, size: u64, skip_trigram: bool) u64 {
+    if (shouldSkipFile(logical_path)) return 0;
     if (size > max_indexed_file_bytes) return 0;
     var content_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer content_arena.deinit();
-    const content = project_file.readAllocNoFollow(io, dir, path, content_arena.allocator(), .limited(max_indexed_file_bytes)) catch return std.math.maxInt(u64);
+    const content = project_file.readAllocNoFollow(io, dir, read_path, content_arena.allocator(), .limited(max_indexed_file_bytes)) catch return std.math.maxInt(u64);
     const hash = std.hash.Wyhash.hash(0, content);
-    indexContentBuffer(explorer, path, content, false) catch {};
+    indexContentBuffer(explorer, logical_path, content, skip_trigram) catch {};
     return hash;
 }
 
@@ -3449,10 +3496,12 @@ fn walkRel(
             const duped = try persistent.dupe(u8, rel);
             errdefer persistent.free(duped);
             const seq = try store.recordSnapshot(duped, stat.size, 0);
-            try known.put(duped, .{ .mtime = mtime, .size = stat.size, .hash = 0, .seen = true });
+            try known.put(duped, .{ .mtime = mtime, .mtime_ns = stat.mtime.nanoseconds, .ctime_ns = stat.ctime.nanoseconds, .inode = stat.inode, .size = stat.size, .hash = 0, .seen = true });
             store.noteMtime(duped, mtime);
             if (FsEvent.init(duped, .created, seq)) |ev| pushEventOrWait(queue, ev);
-            indexFileContentAt(io, explorer, listing, entry.name, duped, tmp, false) catch {};
+            const hash = hashAndIndexFileAt(io, explorer, listing, entry.name, duped, stat.size, false);
+            if (known.getPtr(duped)) |state| state.hash = hash;
+            _ = store.refineLatestSnapshotHash(duped, stat.size, hash);
         }
     }
 
