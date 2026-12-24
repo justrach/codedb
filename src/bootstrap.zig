@@ -592,7 +592,15 @@ pub fn coldLoadOrScan(
             // terms that `word` surfaces (long / low-frequency names). Cheap
             // mmap load, mirroring the trigram load above; `word`/`mcp`
             // already load it, `search` did not.
+            const disk_usable = explorer.wordIndexCanLoadFromDisk();
             loadWordIndexFromDiskIfPresent(io, explorer, data_dir, git_head, allocator);
+            if (disk_usable and !explorer.wordIndexIsComplete()) persist_rebuilt: {
+                const sa = parseSearchArgs(args, cmd_args_start) catch break :persist_rebuilt;
+                if (sa.use_regex) break :persist_rebuilt;
+                explorer.rebuildWordIndex() catch break :persist_rebuilt;
+                persistWordIndexToDisk(io, explorer, data_dir, git_head);
+                @import("cache_budget.zig").enforce(io, std.hash.Wyhash.hash(0, abs_root), allocator);
+            }
         }
         if (std.mem.eql(u8, cmd, "word") or std.mem.eql(u8, cmd, "bench-engine") or std.mem.eql(u8, cmd, "cli-daemon")) {
             loadWordIndexFromDiskIfPresent(io, explorer, data_dir, git_head, allocator);

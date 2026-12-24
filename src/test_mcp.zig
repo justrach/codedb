@@ -5322,6 +5322,25 @@ test "issue-804: refreshed search preserves trigram coverage beyond the content 
     try testing.expectEqual(@as(usize, 3), paths.count());
 }
 
+test "a plain search persists the word index it had to rebuild" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+
+    try project.write("project/src/a.py", "def original():\n    return 1\n");
+    try project.scanOnce("outline", &.{"src/a.py"});
+    try testing.expect(WordIndex.readFromDisk(io, project.data_dir, alloc) == null);
+    try project.scanOnce("search", &.{"original"});
+
+    var words = WordIndex.readFromDisk(io, project.data_dir, alloc) orelse return error.TestUnexpectedResult;
+    defer words.deinit();
+    try testing.expect(words.search("original").len > 0);
+}
+
 test "issue-808: a snapshot that cannot load does not make an older snapshot look fresh" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") != null) return error.SkipZigTest;
