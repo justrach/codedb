@@ -54,6 +54,11 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
         explorer.mu.unlock();
     };
 
+    if (!initial_scan_ok) {
+        scan_done.store(true, .release);
+        mcp_server.setScanState(.ready);
+        return;
+    }
     // Phase gate: bail if shutting down after initial scan
     if (shutdown.load(.acquire)) {
         scan_done.store(true, .release);
