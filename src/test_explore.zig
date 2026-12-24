@@ -3733,12 +3733,14 @@ test "issue-800: word index rebuild keeps files indexed while it runs" {
     defer explorer.deinit();
     try explorer.setRoot(io, root);
 
-    const filler = "def fillerword():\n    return fillervalue\n" ** 1500;
+    var filler: std.ArrayList(u8) = .empty;
+    defer filler.deinit(testing.allocator);
+    for (0..1500) |_| try filler.appendSlice(testing.allocator, "def fillerword():\n    return fillervalue\n");
     for (0..24) |i| {
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "base{d}.py", .{i});
-        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = filler });
-        try explorer.indexFile(name, filler);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = filler.items });
+        try explorer.indexFile(name, filler.items);
     }
     explorer.releaseContents();
 
