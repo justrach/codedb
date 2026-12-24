@@ -470,6 +470,12 @@ pub fn persistWordIndexToDisk(io: std.Io, explorer: *Explorer, data_dir: []const
     explorer.markWordIndexPersisted(generation);
 }
 
+pub fn removeIndexFile(io: std.Io, data_dir: []const u8, name: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, data_dir, .{ .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    dir.deleteFile(io, name) catch {};
+}
+
 pub fn wordIndexMatchesOutlines(explorer: *Explorer) bool {
     explorer.mu.lockShared();
     defer explorer.mu.unlockShared();
@@ -670,12 +676,20 @@ pub fn coldLoadOrScan(
         if (is_search) {
             const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
             if (tmp_tri) |tri| {
-                tri.writeToDisk(io, data_dir, git_head) catch {};
-                tri.deinit();
-                std.heap.c_allocator.destroy(tri);
-                if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
+                const mapped: ?MmapTrigramIndex = blk: {
+                    tri.writeToDisk(io, data_dir, git_head) catch {
+                        removeIndexFile(io, data_dir, "trigram.lookup");
+                        break :blk null;
+                    };
+                    break :blk MmapTrigramIndex.initFromDisk(io, data_dir, allocator);
+                };
+                if (mapped) |loaded| {
+                    tri.deinit();
                     explorer.adoptTrigramIndex(.{ .mmap = loaded });
+                } else {
+                    explorer.adoptTrigramIndex(.{ .heap = tri.* });
                 }
+                std.heap.c_allocator.destroy(tri);
             } else if (!first_cold_search) {
                 var empty = TrigramIndex.init(allocator);
                 defer empty.deinit();
@@ -738,6 +752,7 @@ pub fn coldLoadOrScan(
                 }
                 if (index_profile) profile_tri_write_ns = cio.nanoTimestamp() - t_tri_write;
             }
+            if (!trigram_written) removeIndexFile(io, data_dir, "trigram.lookup");
             // Load only the index successfully written by this build. If build,
             // persistence, or mmap fails, retain contents for fallback search.
             const t_tri_mmap: i128 = if (index_profile) cio.nanoTimestamp() else 0;

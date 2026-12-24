@@ -110,6 +110,7 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
             }
         }
     }
+    if (!trigram_written) bootstrap.removeIndexFile(io, data_dir, "trigram.lookup");
 
     // Phase gate: bail before mmap swap if shutting down
     if (shutdown.load(.acquire) and !must_persist) {

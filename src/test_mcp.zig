@@ -5116,6 +5116,10 @@ const ScratchProject = struct {
     }
 
     fn scan(self: *const ScratchProject, cmd: []const u8, args: []const []const u8, store: *Store, explorer: *Explorer) !void {
+        try self.scanWith(self.data_dir, cmd, args, store, explorer);
+    }
+
+    fn scanWith(self: *const ScratchProject, data_dir: []const u8, cmd: []const u8, args: []const []const u8, store: *Store, explorer: *Explorer) !void {
         var freq: ?*[256][256]u16 = null;
         defer if (freq) |table| {
             @import("index.zig").resetFrequencyTable();
@@ -5125,7 +5129,7 @@ const ScratchProject = struct {
         defer sink.deinit(testing.allocator);
         var out = out_mod.Out{ .file = cio.File.stdout(), .alloc = testing.allocator, .sink = &sink };
         try explorer.setRoot(io, self.root());
-        try bootstrap_mod.coldLoadOrScan(io, testing.allocator, store, explorer, &out, sty.off, cmd, args, 0, self.root(), self.data_dir, &freq);
+        try bootstrap_mod.coldLoadOrScan(io, testing.allocator, store, explorer, &out, sty.off, cmd, args, 0, self.root(), data_dir, &freq);
     }
 
     fn scanOnce(self: *const ScratchProject, cmd: []const u8, args: []const []const u8) !void {
@@ -5339,6 +5343,97 @@ test "a plain search persists the word index it had to rebuild" {
     var words = WordIndex.readFromDisk(io, project.data_dir, alloc) orelse return error.TestUnexpectedResult;
     defer words.deinit();
     try testing.expect(words.search("original").len > 0);
+}
+
+test "a search keeps the trigram index it built when it cannot be saved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const prev_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev_level;
+
+    try project.tmp.dir.createDirPath(io, "cache/trigram.lookup");
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "cache/trigram.lookup/keep", .data = "blocks the rename" });
+    var cache_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = cache_buf[0..try project.tmp.dir.realPathFile(io, "cache", &cache_buf)];
+    try project.write("project/src/a.py", "def freshword():\n    return 2\n");
+    try project.write("project/src/b.py", "def otherword():\n    return 3\n");
+
+    {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try project.scanWith(cache_dir, "search", &.{"reshwor"}, &store, &explorer);
+        try testing.expect(explorer.trigram_index == .heap);
+        const results = try explorer.searchContent("reshwor", testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.path);
+                testing.allocator.free(r.line_text);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+    }
+    try testing.expect((try TrigramIndex.readDiskHeader(io, cache_dir, testing.allocator)) != null);
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try project.scanWith(cache_dir, "search", &.{"freshword return"}, &store, &explorer);
+    try testing.expect(explorer.trigram_index == .heap);
+    const results = try explorer.searchContentRegex("reshwor", testing.allocator, 10);
+    defer {
+        for (results) |r| {
+            testing.allocator.free(r.path);
+            testing.allocator.free(r.line_text);
+        }
+        testing.allocator.free(results);
+    }
+    try testing.expectEqual(@as(usize, 1), results.len);
+}
+
+test "a rescan removes the trigram lookup table it could not replace" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var project: ScratchProject = undefined;
+    try project.init();
+    defer project.deinit();
+    const prev_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev_level;
+
+    try project.tmp.dir.createDirPath(io, "cache/trigram.postings");
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "cache/trigram.postings/keep", .data = "blocks the rename" });
+    var cache_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = cache_buf[0..try project.tmp.dir.realPathFile(io, "cache", &cache_buf)];
+    try project.write("project/src/a.py", "def freshword():\n    return 2\n");
+
+    for ([_][]const u8{ "search", "tree" }) |cmd| {
+        try project.tmp.dir.writeFile(io, .{ .sub_path = "cache/trigram.lookup", .data = "older lookup table" });
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try project.scanWith(cache_dir, cmd, &.{"reshwor"}, &store, &explorer);
+        try testing.expectError(error.FileNotFound, project.tmp.dir.statFile(io, "cache/trigram.lookup", .{}));
+    }
+
+    try project.tmp.dir.writeFile(io, .{ .sub_path = "cache/trigram.lookup", .data = "older lookup table" });
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, project.root());
+    var telem = telemetry_mod.Telemetry.init(io, cache_dir, testing.allocator, true);
+    defer telem.deinit();
+    var scan_done = std.atomic.Value(bool).init(false);
+    var shutdown = std.atomic.Value(bool).init(false);
+    background_mod.scanBg(io, &store, &explorer, project.root(), testing.allocator, &scan_done, &shutdown, cache_dir, project.root(), &telem, cio.milliTimestamp());
+    try testing.expectError(error.FileNotFound, project.tmp.dir.statFile(io, "cache/trigram.lookup", .{}));
 }
 
 test "issue-808: a snapshot that cannot load does not make an older snapshot look fresh" {
