@@ -4254,6 +4254,71 @@ test "issue-756: recursive scheduled work bounds quiet walks and verifies conten
     try testing.expect(std.mem.indexOf(u8, moved_outline.items, "moved_directory_symbol") != null);
 }
 
+test "issue-799: content probe verifies its batch without walking the tree" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..8) |i| {
+        var dir_buf: [16]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&dir_buf, "d{d}", .{i});
+        try tmp.dir.createDirPath(io, dir_name);
+        var path_buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "d{d}/f.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "def original():\n    return 1\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expectEqual(@as(u32, 8), known.count());
+
+    var cursor: usize = 0;
+    debug_directory_opens = 0;
+    debug_content_reads = 0;
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expectEqual(@as(usize, 8), debug_content_reads);
+    try testing.expectEqual(@as(usize, 0), debug_directory_opens);
+
+    try tmp.dir.deleteFile(io, "d3/f.py");
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(!known.contains("d3/f.py"));
+    try testing.expect(!explorer.outlines.contains("d3/f.py"));
+    try testing.expectEqual(@as(u32, 7), known.count());
+}
+
 test "issue-756: policy-file events invalidate descendants despite metadata collisions" {
     const testing = std.testing;
     const io = testing.io;
