@@ -47,7 +47,7 @@ pub const FsEvent = struct {
 };
 
 pub const EventQueue = struct {
-    const CAPACITY = 4096;
+    const CAPACITY = @max(2, 256 * 1024 / @sizeOf(FsEvent));
 
     events: [CAPACITY]?FsEvent = @splat(null),
     head: usize = 0,
@@ -4558,6 +4558,10 @@ test "content probe re-applies ignore rules when an ignore file changed" {
     }
     try testing.expect(known.contains("child/drop.zig"));
     try testing.expect(explorer.outlines.contains("child/drop.zig"));
+}
+
+test "event queue does not reserve megabytes per server" {
+    try std.testing.expect(@sizeOf(EventQueue) <= 512 * 1024);
 }
 
 test "issue-756: policy-file events invalidate descendants despite metadata collisions" {
