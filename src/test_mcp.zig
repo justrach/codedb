@@ -4953,3 +4953,57 @@ test "OpenWispr: callers excludes Swift declarations, locals, and parameter labe
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:5") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:6") != null);
 }
+
+test "issue-802: a snapshot that misses most of the tree is not loaded" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/src");
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/src/a.py", .data = "def original():\n    return 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/src/b.py", .data = "def other():\n    return 2\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, "project", &root_buf)];
+    var data_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = data_buf[0..try tmp.dir.realPathFile(io, "data", &data_buf)];
+    const snap_path = try std.fmt.allocPrint(testing.allocator, "{s}/codedb.snapshot", .{data_dir});
+    defer testing.allocator.free(snap_path);
+    const git_head = @import("git.zig").getGitHead(root, testing.allocator) catch null;
+
+    {
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try watcher.initialScanWithWorkerCount(io, &store, &explorer, root, testing.allocator, false, 1);
+        try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+        try snapshot_mod.writeSnapshot(io, &explorer, root, snap_path, testing.allocator);
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        try testing.expect(bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+        try testing.expectEqual(@as(usize, 2), explorer.outlines.count());
+    }
+
+    for (0..1200) |i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "project/src/added{d}.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def added():\n    return 3\n" });
+    }
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(arena.allocator(), Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try testing.expect(!bootstrap_mod.loadBestSnapshot(io, &explorer, &store, root, data_dir, git_head, arena.allocator()));
+}
