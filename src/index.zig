@@ -1572,6 +1572,7 @@ pub const TrigramIndex = struct {
         defer unique.deinit();
         unique.ensureTotalCapacity(@intCast(tri_count)) catch return null;
         for (0..tri_count) |i| {
+            if (isWhitespaceTrigram(query[i..])) continue;
             const tri = packTrigram(
                 normalizeChar(query[i]),
                 normalizeChar(query[i + 1]),
@@ -1592,9 +1593,8 @@ pub const TrigramIndex = struct {
             sets.appendAssumeCapacity(posting_list);
         }
 
-        if (sets.items.len == 0) {
-            return allocator.alloc([]const u8, 0) catch null;
-        }
+        // Only whitespace trigrams in the query: nothing to narrow by.
+        if (sets.items.len == 0) return null;
 
         // Sort posting lists by size (smallest first) for efficient intersection
         std.mem.sort(*PostingList, sets.items, {}, struct {
@@ -2376,6 +2376,7 @@ pub const MmapTrigramIndex = struct {
         defer unique.deinit();
         unique.ensureTotalCapacity(@intCast(tri_count)) catch return null;
         for (0..tri_count) |i| {
+            if (isWhitespaceTrigram(query[i..])) continue;
             const tri = packTrigram(
                 normalizeChar(query[i]),
                 normalizeChar(query[i + 1]),
@@ -2398,9 +2399,8 @@ pub const MmapTrigramIndex = struct {
             ranges.appendAssumeCapacity(.{ .offset = r.offset, .count = r.count });
         }
 
-        if (ranges.items.len == 0) {
-            return allocator.alloc([]const u8, 0) catch null;
-        }
+        // Only whitespace trigrams in the query: nothing to narrow by.
+        if (ranges.items.len == 0) return null;
 
         std.mem.sort(Range, ranges.items, {}, struct {
             fn lt(_: void, a: Range, b: Range) bool {
@@ -3145,6 +3145,15 @@ fn isWordChar(c: u8) bool {
 pub fn normalizeChar(c: u8) u8 {
     // Lowercase for case-insensitive trigram matching
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn isIndexWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Indexing skips trigrams made only of whitespace, so lookups must skip them too.
+fn isWhitespaceTrigram(s: []const u8) bool {
+    return isIndexWhitespace(s[0]) and isIndexWhitespace(s[1]) and isIndexWhitespace(s[2]);
 }
 
 fn emitSubToken(seg: []const u8, out: *std.ArrayList([]const u8), arena: std.mem.Allocator) !void {

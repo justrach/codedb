@@ -4353,3 +4353,39 @@ test "issue-748: event reconciliation bounds quiet and skipped-file filesystem w
     }
     try testing.expect(known.contains("src/deep/nested/a.py"));
 }
+
+test "issue-812: heap and mmap candidates skip whitespace-only query trigrams" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("src/a.py", "def nested():\n    deep = 2\n");
+    try explorer.indexFile("src/b.py", "def other():\n    return 1\n");
+
+    const heap_results = explorer.trigram_index.candidates("    deep", allocator) orelse
+        return error.NoCandidates;
+    try testing.expectEqual(@as(usize, 1), heap_results.len);
+    try testing.expectEqualStrings("src/a.py", heap_results[0]);
+    try testing.expect(explorer.trigram_index.candidates("    ", allocator) == null);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp_dir.dir.realPathFile(io, ".", &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    try explorer.trigram_index.writeToDisk(io, tmp_path, null);
+
+    var mmap_idx = MmapTrigramIndex.initFromDisk(io, tmp_path, testing.allocator) orelse
+        return error.MmapInitFailed;
+    defer mmap_idx.deinit();
+
+    const mmap_results = mmap_idx.candidates("    deep", allocator) orelse
+        return error.NoCandidates;
+    try testing.expectEqual(@as(usize, 1), mmap_results.len);
+    try testing.expectEqualStrings("src/a.py", mmap_results[0]);
+    try testing.expect(mmap_idx.candidates("    ", allocator) == null);
+}

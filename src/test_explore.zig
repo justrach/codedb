@@ -4044,3 +4044,20 @@ test "issue-781: explore: Rust lifetime quote breaks findBraceEnd line_end" {
     try testing.expectEqual(@as(u32, 4), first_end);
     try testing.expectEqual(@as(u32, 15), third_end);
 }
+
+test "issue-812: a literal with a run of whitespace still matches" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "def nested():\n    deep = 2\n");
+
+    const results = try explorer_inst.searchContent("    deep", testing.allocator, 10);
+    defer {
+        for (results) |r| {
+            testing.allocator.free(r.line_text);
+            testing.allocator.free(r.path);
+        }
+        testing.allocator.free(results);
+    }
+    try testing.expectEqual(@as(usize, 1), results.len);
+}
