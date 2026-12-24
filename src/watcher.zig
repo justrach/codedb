@@ -2658,7 +2658,13 @@ fn probeKnownFiles(
             try unverified.put(path.*, {});
             continue;
         };
+        const policy_hash: ?u64 = if (!isPolicyPath(path.*)) null else if (known.get(path.*)) |file| file.hash else null;
         try applyKnownFile(io, store, explorer, queue, known, dir, path.*, path.*, stat, true, &content_arena, real_root);
+        if (policy_hash) |before| {
+            if (known.get(path.*)) |file| {
+                if (file.hash != before) try unverified.put(path.*, {});
+            }
+        }
     }
     try incrementalDiffEvents(io, store, explorer, queue, known, dirs, root, persistent, tmp, &unverified);
 }
@@ -4491,6 +4497,67 @@ test "issue-803: files the watcher discovers respect the trigram file cap" {
     }
     try testing.expectEqual(@as(usize, 2), with_trigrams);
     try testing.expectEqual(@as(u32, 1), explorer.skip_trigram_files.count());
+}
+
+test "content probe re-applies ignore rules when an ignore file changed" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "child");
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "# none\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/drop.zig", .data = "pub fn dropped() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/keep.zig", .data = "pub fn kept() void {}\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expect(known.contains("child/.gitignore"));
+    try testing.expect(known.contains("child/drop.zig"));
+
+    var cursor: usize = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "drop.zig\n" });
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(!known.contains("child/drop.zig"));
+    try testing.expect(!explorer.outlines.contains("child/drop.zig"));
+    try testing.expect(known.contains("child/keep.zig"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "# none again\n" });
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(known.contains("child/drop.zig"));
+    try testing.expect(explorer.outlines.contains("child/drop.zig"));
 }
 
 test "issue-756: policy-file events invalidate descendants despite metadata collisions" {
