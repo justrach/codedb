@@ -4953,3 +4953,56 @@ test "OpenWispr: callers excludes Swift declarations, locals, and parameter labe
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:5") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "calls.swift:6") != null);
 }
+
+test "issue-804: reindex refreshes the on-disk indexes after an edit at the same HEAD" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR" }) |name| {
+        if (cio.posixGetenv(name) != null) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/src");
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/src/a.py", .data = "def staleword():\n    return 1\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, "project", &root_buf)];
+    var data_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data_dir = data_buf[0..try tmp.dir.realPathFile(io, "data", &data_buf)];
+
+    const git_base = [_][]const u8{ "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/nonexistent" };
+    const init_res = cio.runCapture(.{ .allocator = alloc, .argv = &.{ "git", "init", "-q" }, .cwd = root }) catch return error.SkipZigTest;
+    if (init_res.term != .Exited or init_res.term.Exited != 0) return error.SkipZigTest;
+    _ = try cio.runCapture(.{ .allocator = alloc, .argv = &(git_base ++ [_][]const u8{ "add", "-A" }), .cwd = root });
+    const commit = try cio.runCapture(.{ .allocator = alloc, .argv = &(git_base ++ [_][]const u8{ "commit", "-q", "-m", "c" }), .cwd = root });
+    try testing.expect(commit.term == .Exited and commit.term.Exited == 0);
+
+    var freq: ?*[256][256]u16 = null;
+    defer if (freq) |table| {
+        @import("index.zig").resetFrequencyTable();
+        testing.allocator.destroy(table);
+    };
+    for (0..2) |pass| {
+        if (pass == 1) try tmp.dir.writeFile(io, .{ .sub_path = "project/src/a.py", .data = "def freshword():\n    return 2\n" });
+        var store = Store.init(testing.allocator);
+        defer store.deinit();
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(testing.allocator);
+        var out = out_mod.Out{ .file = cio.File.stdout(), .alloc = testing.allocator, .sink = &sink };
+        try bootstrap_mod.coldLoadOrScan(io, testing.allocator, &store, &explorer, &out, sty.off, "reindex", &.{}, 0, root, data_dir, &freq);
+    }
+
+    var words = WordIndex.readFromDisk(io, data_dir, alloc) orelse return error.TestUnexpectedResult;
+    defer words.deinit();
+    try testing.expect(words.search("freshword").len > 0);
+    var trigrams = TrigramIndex.readFromDisk(io, data_dir, alloc) orelse return error.TestUnexpectedResult;
+    defer trigrams.deinit();
+    const candidates = trigrams.candidates("freshword", alloc) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), candidates.len);
+}
