@@ -168,7 +168,7 @@ pub fn loadBestSnapshot(
     current_git_head: ?[40]u8,
     allocator: std.mem.Allocator,
 ) bool {
-    return loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, current_git_head, allocator, true);
+    return loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, current_git_head, allocator, true, false);
 }
 
 fn loadBestSnapshotChecked(
@@ -180,6 +180,7 @@ fn loadBestSnapshotChecked(
     current_git_head: ?[40]u8,
     allocator: std.mem.Allocator,
     check_drift: bool,
+    newest_only: bool,
 ) bool {
     const root_dir = explorer.root_dir orelse return false;
     const canonical_root = explorer.root_path orelse return false;
@@ -222,6 +223,7 @@ fn loadBestSnapshotChecked(
     if (central_first) {
         if (central_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
+            if (newest_only and snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) return false;
         }
         if (root_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
@@ -229,6 +231,7 @@ fn loadBestSnapshotChecked(
     } else {
         if (root_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
+            if (newest_only and snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) return false;
         }
         if (central_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
@@ -560,15 +563,15 @@ pub fn coldLoadOrScan(
     // On drift, skip the load entirely and fall into the cold rescan branch,
     // which repersists a fresh snapshot so the next call is warm again.
     // CODEDB_NO_AUTO_REFRESH=1 pins the old load-only behavior.
-    const stale = cliIsQueryCmd(cmd) and
-        cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null and
+    const auto_refresh = cliIsQueryCmd(cmd) and cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null;
+    const stale = auto_refresh and
         snapshotIsStale(io, abs_root, data_dir, git_head, explorer.root_path orelse abs_root, allocator);
 
     // semantic-index embeds source bytes and persists their content identity;
     // it must never inherit a snapshot that can lag the live worktree.
     const force_rescan = commandForcesRescan(cmd);
     const snapshot_t0 = cio.nanoTimestamp();
-    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, git_head, allocator, false);
+    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, git_head, allocator, false, auto_refresh);
     const snapshot_elapsed = cio.nanoTimestamp() - snapshot_t0;
 
     // The word index powers codedb_word and BM25 ranked search. It must be
