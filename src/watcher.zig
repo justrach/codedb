@@ -47,7 +47,7 @@ pub const FsEvent = struct {
 };
 
 pub const EventQueue = struct {
-    const CAPACITY = 4096;
+    const CAPACITY = @max(2, 256 * 1024 / @sizeOf(FsEvent));
 
     events: [CAPACITY]?FsEvent = @splat(null),
     head: usize = 0,
@@ -105,6 +105,8 @@ pub var debug_directory_opens: usize = 0;
 pub var debug_content_reads: usize = 0;
 const recursive_probe_files_per_tick: usize = 64;
 const recursive_audit_interval_ns: u64 = 60 * std.time.ns_per_s;
+const recursive_idle_wait_ms: u64 = 2000;
+const recursive_wait_slice_ms: u64 = 1000;
 
 fn parentRel(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
@@ -138,6 +140,7 @@ const InitialScanEntry = struct {
     size: u64,
     stat_succeeded: bool,
     skip_trigram: bool,
+    needs_search_fallback: bool = false,
 };
 
 const ParsedScanFile = struct {
@@ -212,7 +215,7 @@ const WorkerParsedResults = struct {
 /// to 1MB also get trigram coverage; 1MB..this cap get outline+word but skip
 /// trigram (see effective_skip_trigram); past this cap the file is skipped.
 /// Was 512KB, which silently dropped 512KB-1MB source files entirely.
-const max_indexed_file_bytes = 2 * 1024 * 1024;
+pub const max_indexed_file_bytes = 2 * 1024 * 1024;
 
 /// #635: byte threshold for the trigram index. Files up to this size get trigram
 /// coverage; larger files (up to max_indexed_file_bytes) still get outline+word
@@ -500,6 +503,7 @@ pub const FilteredWalker = struct {
     pub const Entry = struct {
         path: []const u8, // relative path — valid until next call to next()
         size: u64,
+        mtime: i128 = 0,
     };
 
     pub fn init(io: std.Io, root: std.Io.Dir, allocator: std.mem.Allocator) !FilteredWalker {
@@ -772,7 +776,7 @@ pub const FilteredWalker = struct {
                     self.name_buffer.shrinkRetainingCapacity(self.dir_prefix_len);
                     continue;
                 }
-                return .{ .path = self.name_buffer.items, .size = stable_stat.size };
+                return .{ .path = self.name_buffer.items, .size = stable_stat.size, .mtime = stable_stat.mtime.nanoseconds };
             } else {
                 // Directory exhausted — pop and restore parent prefix
                 if (self.stack.items.len > 1) {
@@ -1076,7 +1080,7 @@ fn initialScanWorker(io: std.Io, results: *WorkerParsedResults, dir: std.Io.Dir,
         const file = parseInitialScanWorkerEntry(io, results, dir, entry, scratch.allocator());
         if (file) |f| {
             if (results.trigram_shard) |*ts| {
-                if (!f.skip_trigram and f.content.len <= max_trigram_file_bytes) {
+                if (f.content.len <= max_trigram_file_bytes) {
                     ts.indexFile(f.path, f.content) catch {};
                 }
             }
@@ -1345,17 +1349,22 @@ fn extractTrigramMasks(
 
 // Build a private trigram shard from a chunk of InitialScanEntry items — reads
 // each file, extracts trigrams, and inserts postings directly, all on the worker.
-// Used by the skip_outlines fast path in initialScanWithTrigrams.
-fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []const InitialScanEntry, build_error: *?anyerror) void {
+// Used only for a one-shot cold literal search.
+fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, literal: []const u8, build_error: *?anyerror) void {
     const index_m = @import("index.zig");
     var local = std.AutoHashMap(index_m.Trigram, index_m.PostingMask).init(std.heap.c_allocator);
     defer local.deinit();
     local.ensureTotalCapacity(4096) catch {};
-    for (entries) |entry| {
-        if (entry.size > max_trigram_file_bytes or shouldSkipFile(entry.path)) continue;
+    for (entries) |*entry| {
+        if (shouldSkipFile(entry.path)) continue;
         const content = (readIndexableFile(io, dir, entry.path, std.heap.c_allocator, entry.size, false) catch continue) orelse continue;
         defer std.heap.c_allocator.free(content);
-        if (content.len > max_trigram_file_bytes) continue;
+        if (content.len > max_trigram_file_bytes) {
+            // Only matches should share the per-file result budget. Check
+            // now while the bytes are available, before releasing the buffer.
+            entry.needs_search_fallback = explore_mod.indexOfCaseInsensitive(content, literal) != null;
+            continue;
+        }
         local.clearRetainingCapacity();
         extractTrigramMasks(content, &local) catch |err| {
             build_error.* = err;
@@ -1510,7 +1519,7 @@ pub fn initialScanWithTrigrams(
     root: []const u8,
     allocator: std.mem.Allocator,
     trigram_alloc: std.mem.Allocator,
-    skip_outlines: bool,
+    cold_literal: ?[]const u8,
 ) !?*TrigramIndex {
     var owned_dir: ?std.Io.Dir = null;
     const dir = if (explorer.root_dir) |stable| blk: {
@@ -1543,27 +1552,37 @@ pub fn initialScanWithTrigrams(
     tmp_tri.index.ensureTotalCapacity(131072) catch {};
     tmp_tri.path_to_id.ensureTotalCapacity(@intCast(@min(entries.items.len, 65536))) catch {};
 
-    if (n_workers == 1) {
+    if (cold_literal) |literal| {
+        try buildColdSearchTrigrams(io, tmp_tri, dir, entries.items, allocator, n_workers, literal);
+        // #814: a trigram-only scan has no outlines to fall back on. Keep
+        // only validated text paths, after all workers have finished.
         for (entries.items) |entry| {
-            if (skip_outlines and entry.size > max_trigram_file_bytes) continue;
+            if (entry.needs_search_fallback) try explorer.addColdSearchFallback(entry.path);
+        }
+    } else if (n_workers == 1) {
+        for (entries.items) |entry| {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const parsed = parseInitialScanEntry(io, dir, entry, arena.allocator(), arena.allocator()) catch null;
             if (parsed) |file| {
-                if (!skip_outlines) {
-                    explorer.commitParsedFileOwnedOutline(file.path, file.content, file.outline, true, true) catch continue;
-                }
+                explorer.commitParsedFileOwnedOutline(file.path, file.content, file.outline, true, true) catch continue;
                 if (file.content.len <= max_trigram_file_bytes) {
                     tmp_tri.indexFile(file.path, file.content) catch {};
                 }
             }
         }
-        return tmp_tri;
-    }
-
-    if (!skip_outlines) {
+    } else {
         try scanParsedBatches(io, store, explorer, dir, entries.items, allocator, n_workers, null, tmp_tri, null);
-        return tmp_tri;
+    }
+    return tmp_tri;
+}
+
+fn buildColdSearchTrigrams(io: std.Io, tmp_tri: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, allocator: std.mem.Allocator, n_workers: usize, literal: []const u8) !void {
+    if (n_workers == 1) {
+        var build_error: ?anyerror = null;
+        readAndBuildTrigramShardWorker(io, tmp_tri, dir, entries, literal, &build_error);
+        if (build_error) |err| return err;
+        return;
     }
 
     // Shards use c_allocator so no caller-provided allocator is touched from
@@ -1585,8 +1604,8 @@ pub fn initialScanWithTrigrams(
     var joined = false;
     errdefer if (!joined) for (threads[0..spawned]) |thread| thread.join();
 
-    const chunk_size = entries.items.len / n_workers;
-    const remainder = entries.items.len % n_workers;
+    const chunk_size = entries.len / n_workers;
+    const remainder = entries.len % n_workers;
 
     // Read files + build trigrams into private shards in parallel.
     var offset: usize = 0;
@@ -1595,11 +1614,11 @@ pub fn initialScanWithTrigrams(
         shards_initialized += 1;
         const extra: usize = if (i < remainder) 1 else 0;
         const count = chunk_size + extra;
-        const chunk = entries.items[offset .. offset + count];
+        const chunk = entries[offset .. offset + count];
         offset += count;
         shard.index.ensureTotalCapacity(32768) catch {};
         shard.path_to_id.ensureTotalCapacity(@intCast(count)) catch {};
-        threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, &build_errors[i] });
+        threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, literal, &build_errors[i] });
         spawned += 1;
     }
     for (threads[0..spawned]) |thread| thread.join();
@@ -1612,7 +1631,6 @@ pub fn initialScanWithTrigrams(
         shard.deinit();
         shards_deinitialized += 1;
     }
-    return tmp_tri;
 }
 
 /// Called from main thread to do the initial scan before listening.
@@ -2619,6 +2637,53 @@ fn addRecursiveProbePaths(known: *const FileMap, cursor: *usize, dirty: *DirtySe
     cursor.* = (start + limit) % count;
 }
 
+fn probeKnownFiles(
+    io: std.Io,
+    store: *Store,
+    explorer: *Explorer,
+    queue: *EventQueue,
+    known: *FileMap,
+    dirs: *DirMap,
+    root: []const u8,
+    persistent: std.mem.Allocator,
+    tmp: std.mem.Allocator,
+    cursor: *usize,
+) !void {
+    const dir = explorer.root_dir orelse return error.ProjectRootUnavailable;
+    var selected = DirtySet.init(tmp);
+    defer selected.deinit();
+    try addRecursiveProbePaths(known, cursor, &selected);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_root = root_buf[0..try dir.realPathFile(io, ".", &root_buf)];
+    var content_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer content_arena.deinit();
+    var unverified = DirtySet.init(tmp);
+    defer unverified.deinit();
+    var it = selected.keyIterator();
+    while (it.next()) |path| {
+        const entry = dir.statFile(io, path.*, .{ .follow_symlinks = false }) catch {
+            try unverified.put(path.*, {});
+            continue;
+        };
+        if (entry.kind != .file) {
+            try unverified.put(path.*, {});
+            continue;
+        }
+        const stat = project_file.statNoFollowAtRoot(io, dir, real_root, path.*) catch {
+            try unverified.put(path.*, {});
+            continue;
+        };
+        const policy_hash: ?u64 = if (!isPolicyPath(path.*)) null else if (known.get(path.*)) |file| file.hash else null;
+        try applyKnownFile(io, store, explorer, queue, known, dir, path.*, path.*, stat, true, &content_arena, real_root);
+        if (policy_hash) |before| {
+            if (known.get(path.*)) |file| {
+                if (file.hash != before) try unverified.put(path.*, {});
+            }
+        }
+    }
+    try incrementalDiffEvents(io, store, explorer, queue, known, dirs, root, persistent, tmp, &unverified);
+}
+
 // This is the recursive stream's scheduled dispatch path, not the fallback
 // watcher's two-second full-tree polling path. Verify a bounded slice of
 // content for same-metadata rewrites; audit all directory metadata less often
@@ -2638,10 +2703,7 @@ fn runRecursiveScheduled(
     cursor: *usize,
 ) !void {
     if (probe_due and known.count() > 0) {
-        var probe_dirty = DirtySet.init(tmp);
-        defer probe_dirty.deinit();
-        try addRecursiveProbePaths(known, cursor, &probe_dirty);
-        try incrementalDiffEvents(io, store, explorer, queue, known, dirs, root, persistent, tmp, &probe_dirty);
+        try probeKnownFiles(io, store, explorer, queue, known, dirs, root, persistent, tmp, cursor);
     }
     if (audit_due) {
         var audit_dirty = DirtySet.init(tmp);
@@ -2769,8 +2831,8 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
         var dirty = DirtySet.init(wait_arena.allocator());
 
         if (recursive) |stream| {
-            var attempts: usize = 0;
-            while (attempts < 20) : (attempts += 1) {
+            var waited = cio.Timer.start() catch unreachable;
+            while (true) {
                 const state = stream.drain(&dirty);
                 if (state.fallback) {
                     stream.destroy();
@@ -2792,7 +2854,9 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
                     break;
                 }
                 if (dirty.count() > 0 or shutdown.load(.acquire)) break;
-                cio.sleepMs(100);
+                const waited_ms = waited.read() / std.time.ns_per_ms;
+                if (waited_ms >= recursive_idle_wait_ms) break;
+                stream.wait(@min(recursive_idle_wait_ms - waited_ms, recursive_wait_slice_ms));
             }
             // File-level events identify excluded activity precisely. Policy
             // files remain eligible, and loss flags above still force audits.
@@ -2879,11 +2943,12 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
                 _ = store.recordSnapshot(entry.path, entry.size, 0) catch {};
                 file_count += 1;
                 const effective_skip = file_count > max_trigram_files;
-                indexFileContent(io, explorer, dir, entry.path, backing, effective_skip) catch {};
+                const hash = hashAndIndexFileAt(io, explorer, dir, entry.path, entry.path, entry.size, effective_skip);
+                _ = store.refineLatestSnapshotHash(entry.path, entry.size, hash);
                 const stat = project_file.statNoFollow(io, dir, entry.path) catch continue;
                 const mtime: i64 = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms));
                 const duped = backing.dupe(u8, entry.path) catch continue;
-                known.put(duped, .{ .mtime = mtime, .size = entry.size, .hash = 0, .seen = false }) catch backing.free(duped);
+                known.put(duped, .{ .mtime = mtime, .size = entry.size, .hash = hash, .seen = false }) catch backing.free(duped);
             }
             armAndCloseGap(io, &watch, stable_root, store, explorer, queue, &known, &dirs, root, backing);
             if (recursive != null) watch.reset(io);
@@ -2950,7 +3015,8 @@ pub fn incrementalLoop(io: std.Io, store: *Store, explorer: *Explorer, queue: *E
 fn indexContentBuffer(explorer: *Explorer, path: []const u8, content: []const u8, skip_trigram: bool) !void {
     const check_len = @min(content.len, 512);
     if (std.mem.indexOfScalar(u8, content[0..check_len], 0) != null) return; // binary
-    const effective_skip_trigram = skip_trigram or (content.len > max_trigram_file_bytes);
+    const effective_skip_trigram = skip_trigram or (content.len > max_trigram_file_bytes) or
+        explorer.trigramCapBlocks(path, trigramFileCap());
     if (effective_skip_trigram) {
         try explorer.indexFileSkipTrigram(path, content);
     } else {
@@ -2968,13 +3034,17 @@ fn indexContentBuffer(explorer: *Explorer, path: []const u8, content: []const u8
 /// hashed but not indexed, matching the prior hash-then-index split behavior.
 /// `size` is the caller's already-stat'd size, so there is no extra stat here.
 fn hashAndIndexFile(io: std.Io, explorer: *Explorer, dir: std.Io.Dir, path: []const u8, size: u64) u64 {
-    if (shouldSkipFile(path)) return 0;
+    return hashAndIndexFileAt(io, explorer, dir, path, path, size, false);
+}
+
+fn hashAndIndexFileAt(io: std.Io, explorer: *Explorer, dir: std.Io.Dir, read_path: []const u8, logical_path: []const u8, size: u64, skip_trigram: bool) u64 {
+    if (shouldSkipFile(logical_path)) return 0;
     if (size > max_indexed_file_bytes) return 0;
     var content_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer content_arena.deinit();
-    const content = project_file.readAllocNoFollow(io, dir, path, content_arena.allocator(), .limited(max_indexed_file_bytes)) catch return std.math.maxInt(u64);
+    const content = project_file.readAllocNoFollow(io, dir, read_path, content_arena.allocator(), .limited(max_indexed_file_bytes)) catch return std.math.maxInt(u64);
     const hash = std.hash.Wyhash.hash(0, content);
-    indexContentBuffer(explorer, path, content, false) catch {};
+    indexContentBuffer(explorer, logical_path, content, skip_trigram) catch {};
     return hash;
 }
 
@@ -3449,10 +3519,12 @@ fn walkRel(
             const duped = try persistent.dupe(u8, rel);
             errdefer persistent.free(duped);
             const seq = try store.recordSnapshot(duped, stat.size, 0);
-            try known.put(duped, .{ .mtime = mtime, .size = stat.size, .hash = 0, .seen = true });
+            try known.put(duped, .{ .mtime = mtime, .mtime_ns = stat.mtime.nanoseconds, .ctime_ns = stat.ctime.nanoseconds, .inode = stat.inode, .size = stat.size, .hash = 0, .seen = true });
             store.noteMtime(duped, mtime);
             if (FsEvent.init(duped, .created, seq)) |ev| pushEventOrWait(queue, ev);
-            indexFileContentAt(io, explorer, listing, entry.name, duped, tmp, false) catch {};
+            const hash = hashAndIndexFileAt(io, explorer, listing, entry.name, duped, stat.size, false);
+            if (known.getPtr(duped)) |state| state.hash = hash;
+            _ = store.refineLatestSnapshotHash(duped, stat.size, hash);
         }
     }
 
@@ -3549,7 +3621,7 @@ fn isCodedbSnapshotArtifact(path: []const u8) bool {
         (std.mem.startsWith(u8, base, "codedb.snapshot.") and std.mem.endsWith(u8, base, ".tmp"));
 }
 
-fn shouldSkipFile(path: []const u8) bool {
+pub fn shouldSkipFile(path: []const u8) bool {
     if (isCodedbSnapshotArtifact(path)) return true;
     for (skip_extensions) |ext| {
         if (std.mem.endsWith(u8, path, ext)) return true;
@@ -4252,6 +4324,287 @@ test "issue-756: recursive scheduled work bounds quiet walks and verifies conten
     defer moved_outline.deinit(testing.allocator);
     try testing.expect(try explorer.renderOutline("generated.lock/main.py", testing.allocator, &moved_outline, false));
     try testing.expect(std.mem.indexOf(u8, moved_outline.items, "moved_directory_symbol") != null);
+}
+
+test "issue-798: content probe keeps the version of a file the watcher indexed" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    const before = "def original():\n    return 1\n";
+    const after = "def modified():\n    return 2\n";
+    try testing.expectEqual(before.len, after.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = before });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/b.py", .data = "def b():\n    return 1\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expectEqual(@as(u32, 2), known.count());
+    const indexed_seq = store.currentSeq();
+    while (queue.pop() != null) {}
+
+    var cursor: usize = 0;
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expectEqual(indexed_seq, store.currentSeq());
+    try testing.expect(queue.pop() == null);
+    try testing.expectEqual(std.hash.Wyhash.hash(0, before), known.get("src/a.py").?.hash);
+    try testing.expectEqual(std.hash.Wyhash.hash(0, before), store.getLatest("src/a.py").?.hash);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.py", .data = after });
+    const root_dir = explorer.root_dir orelse return error.TestUnexpectedResult;
+    const stat = try root_dir.statFile(io, "src/a.py", .{ .follow_symlinks = false });
+    const old = known.getPtr("src/a.py").?;
+    old.mtime = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms));
+    old.mtime_ns = stat.mtime.nanoseconds;
+    old.ctime_ns = stat.ctime.nanoseconds;
+    old.inode = stat.inode;
+    old.size = stat.size;
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expectEqual(indexed_seq + 1, store.currentSeq());
+    var outline: std.ArrayList(u8) = .empty;
+    defer outline.deinit(testing.allocator);
+    try testing.expect(try explorer.renderOutline("src/a.py", testing.allocator, &outline, false));
+    try testing.expect(std.mem.indexOf(u8, outline.items, "modified") != null);
+}
+
+test "issue-799: content probe verifies its batch without walking the tree" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..8) |i| {
+        var dir_buf: [16]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&dir_buf, "d{d}", .{i});
+        try tmp.dir.createDirPath(io, dir_name);
+        var path_buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "d{d}/f.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "def original():\n    return 1\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expectEqual(@as(u32, 8), known.count());
+
+    var cursor: usize = 0;
+    debug_directory_opens = 0;
+    debug_content_reads = 0;
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expectEqual(@as(usize, 8), debug_content_reads);
+    try testing.expectEqual(@as(usize, 0), debug_directory_opens);
+
+    try tmp.dir.deleteFile(io, "d3/f.py");
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(!known.contains("d3/f.py"));
+    try testing.expect(!explorer.outlines.contains("d3/f.py"));
+    try testing.expectEqual(@as(u32, 7), known.count());
+}
+
+test "issue-803: files the watcher discovers respect the trigram file cap" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.py", "b.py", "c.py" };
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def original():\n    return 1\n" });
+    }
+    cio.posixSetenv("CODEDB_TRIGRAM_CAP", "2");
+    defer cio.posixUnsetenv("CODEDB_TRIGRAM_CAP");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expectEqual(@as(u32, 3), known.count());
+    var with_trigrams: usize = 0;
+    for (names) |name| {
+        if (explorer.trigram_index.containsFile(name)) with_trigrams += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), with_trigrams);
+    try testing.expectEqual(@as(u32, 1), explorer.skip_trigram_files.count());
+}
+
+test "issue-806: the single-pass search scan indexes trigrams for the files it commits" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.py", "b.py", "c.py" };
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "def original():\n    return 1\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    const tri = (try initialScanWithTrigrams(io, &store, &explorer, root, testing.allocator, std.heap.c_allocator, null)) orelse return error.TestUnexpectedResult;
+    defer {
+        tri.deinit();
+        std.heap.c_allocator.destroy(tri);
+    }
+    try testing.expectEqual(@as(usize, 3), explorer.outlines.count());
+    const hits = tri.candidates("original", testing.allocator) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(hits);
+    try testing.expectEqual(@as(usize, 3), hits.len);
+}
+
+test "content probe re-applies ignore rules when an ignore file changed" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "child");
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "# none\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/drop.zig", .data = "pub fn dropped() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/keep.zig", .data = "pub fn kept() void {}\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPathFile(io, ".", &root_buf);
+    const root = root_buf[0..root_len];
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    var known = FileMap.init(testing.allocator);
+    defer {
+        var it = known.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        known.deinit();
+    }
+    var dirs = DirMap.init(testing.allocator);
+    defer {
+        var it = dirs.keyIterator();
+        while (it.next()) |path| testing.allocator.free(path.*);
+        dirs.deinit();
+    }
+    const queue = try testing.allocator.create(EventQueue);
+    defer testing.allocator.destroy(queue);
+    queue.* = .{};
+    for (0..2) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try incrementalDiffInner(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator());
+    }
+    try testing.expect(known.contains("child/.gitignore"));
+    try testing.expect(known.contains("child/drop.zig"));
+
+    var cursor: usize = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "drop.zig\n" });
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(!known.contains("child/drop.zig"));
+    try testing.expect(!explorer.outlines.contains("child/drop.zig"));
+    try testing.expect(known.contains("child/keep.zig"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "child/.gitignore", .data = "# none again\n" });
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try runRecursiveScheduled(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), true, false, &cursor);
+    }
+    try testing.expect(known.contains("child/drop.zig"));
+    try testing.expect(explorer.outlines.contains("child/drop.zig"));
+}
+
+test "event queue does not reserve megabytes per server" {
+    try std.testing.expect(@sizeOf(EventQueue) <= 512 * 1024);
 }
 
 test "issue-756: policy-file events invalidate descendants despite metadata collisions" {

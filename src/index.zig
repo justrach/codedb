@@ -1572,6 +1572,7 @@ pub const TrigramIndex = struct {
         defer unique.deinit();
         unique.ensureTotalCapacity(@intCast(tri_count)) catch return null;
         for (0..tri_count) |i| {
+            if (isWhitespaceTrigram(query[i..])) continue;
             const tri = packTrigram(
                 normalizeChar(query[i]),
                 normalizeChar(query[i + 1]),
@@ -1592,9 +1593,8 @@ pub const TrigramIndex = struct {
             sets.appendAssumeCapacity(posting_list);
         }
 
-        if (sets.items.len == 0) {
-            return allocator.alloc([]const u8, 0) catch null;
-        }
+        // Only whitespace trigrams in the query: nothing to narrow by.
+        if (sets.items.len == 0) return null;
 
         // Sort posting lists by size (smallest first) for efficient intersection
         std.mem.sort(*PostingList, sets.items, {}, struct {
@@ -2376,6 +2376,7 @@ pub const MmapTrigramIndex = struct {
         defer unique.deinit();
         unique.ensureTotalCapacity(@intCast(tri_count)) catch return null;
         for (0..tri_count) |i| {
+            if (isWhitespaceTrigram(query[i..])) continue;
             const tri = packTrigram(
                 normalizeChar(query[i]),
                 normalizeChar(query[i + 1]),
@@ -2398,9 +2399,8 @@ pub const MmapTrigramIndex = struct {
             ranges.appendAssumeCapacity(.{ .offset = r.offset, .count = r.count });
         }
 
-        if (ranges.items.len == 0) {
-            return allocator.alloc([]const u8, 0) catch null;
-        }
+        // Only whitespace trigrams in the query: nothing to narrow by.
+        if (ranges.items.len == 0) return null;
 
         std.mem.sort(Range, ranges.items, {}, struct {
             fn lt(_: void, a: Range, b: Range) bool {
@@ -2692,7 +2692,7 @@ pub const AnyTrigramIndex = union(enum) {
 
     pub fn containsFile(self: *const AnyTrigramIndex, path: []const u8) bool {
         return switch (self.*) {
-            .heap => |*h| h.file_trigrams.contains(path),
+            .heap => |*h| h.path_to_id.contains(path),
             .mmap => |*m| m.containsFile(path),
             .mmap_overlay => |*mo| (mo.base.containsFile(path) and !mo.masked.contains(path)) or
                 mo.overlay.file_trigrams.contains(path),
@@ -2869,7 +2869,6 @@ pub fn decomposeRegex(pattern: []const u8, allocator: std.mem.Allocator) !RegexQ
 
     {
         var depth: usize = 0;
-        var in_bracket = false;
         var i: usize = 0;
         while (i < pattern.len) {
             const c = pattern[i];
@@ -2878,17 +2877,8 @@ pub fn decomposeRegex(pattern: []const u8, allocator: std.mem.Allocator) !RegexQ
                 continue;
             }
             if (c == '[') {
-                in_bracket = true;
-                i += 1;
-                continue;
-            }
-            if (c == ']') {
-                in_bracket = false;
-                i += 1;
-                continue;
-            }
-            if (in_bracket) {
-                i += 1;
+                i = classClose(pattern, i);
+                if (i < pattern.len) i += 1;
                 continue;
             }
             if (c == '(') {
@@ -3003,23 +2993,30 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
                     // Character class — breaks literal chain
                     try flushLiterals(allocator, &literals, &trigrams_list, &seen);
                     i += 2;
-                    // If followed by quantifier, skip it too
-                    if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
+                    continue;
+                },
+                't', 'n', 'r' => {
+                    // Control characters nanoregex knows, as they are in the file
+                    const char: u8 = switch (next) {
+                        't' => '\t',
+                        'n' => '\n',
+                        else => '\r',
+                    };
+                    try literals.append(allocator, char);
+                    i += 2;
                     continue;
                 },
                 else => {
-                    // Escaped literal char (e.g. \. \( \) \\ etc.)
+                    // An anchor (\A, \z), another control character (\0) or a letter
+                    // that may not stand for itself: no trigram may depend on it
+                    if (std.ascii.isAlphanumeric(next)) {
+                        try flushLiterals(allocator, &literals, &trigrams_list, &seen);
+                        i += 2;
+                        continue;
+                    }
+                    // Escaped punctuation (e.g. \. \( \) \\ etc.)
                     try literals.append(allocator, next);
                     i += 2;
-                    // Check for quantifier after escaped char
-                    if (i < pattern.len and isQuantifier(pattern[i])) {
-                        // Quantifier on single char — pop it and flush
-                        if (literals.items.len > 0) {
-                            _ = literals.pop();
-                        }
-                        try flushLiterals(allocator, &literals, &trigrams_list, &seen);
-                        i += 1;
-                    }
                     continue;
                 },
             }
@@ -3028,19 +3025,27 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
         // Character class [...]
         if (c == '[') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
-            // Skip to closing ]
-            i += 1;
-            if (i < pattern.len and pattern[i] == '^') i += 1;
-            if (i < pattern.len and pattern[i] == ']') i += 1; // literal ] at start
-            while (i < pattern.len and pattern[i] != ']') : (i += 1) {}
+            i = classClose(pattern, i);
             if (i < pattern.len) i += 1; // skip ]
-            // Skip quantifier after class
-            if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
             continue;
         }
 
-        // Grouping parens — just skip them, process contents
-        if (c == '(' or c == ')') {
+        // Group: its contents are only required when it has a single branch and
+        // cannot be left out
+        if (c == '(') {
+            try flushLiterals(allocator, &literals, &trigrams_list, &seen);
+            const group = scanGroup(pattern, i);
+            const optional = group.end < pattern.len and isQuantifier(pattern[group.end]) and pattern[group.end] != '+';
+            if (group.has_branches or optional) {
+                i = group.end;
+            } else {
+                i += 1;
+                if (std.mem.startsWith(u8, pattern[i..], "?:")) i += 2;
+            }
+            continue;
+        }
+
+        if (c == ')') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
             i += 1;
             continue;
@@ -3057,13 +3062,13 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
         if (c == '.') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
             i += 1;
-            if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
             continue;
         }
 
-        // Quantifiers on previous char
+        // Quantifiers, also after an escape, a class or a dot
         if (isQuantifier(c)) {
-            // Remove last literal (it's now optional/repeated)
+            // Remove last literal (it's now optional/repeated); a class or a dot
+            // has already ended the run and leaves none
             if (literals.items.len > 0) {
                 _ = literals.pop();
             }
@@ -3090,6 +3095,45 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
     return trigrams_list.toOwnedSlice(allocator);
 }
 
+/// Locate the closing bracket (or pattern.len). As in nanoregex, a leading
+/// or escaped `]` is literal, so `|` and `)` can still be class members.
+fn classClose(pattern: []const u8, start: usize) usize {
+    var i = start + 1;
+    if (i < pattern.len and pattern[i] == '^') i += 1;
+    if (i < pattern.len and pattern[i] == ']') i += 1;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == ']') return i;
+        if (pattern[i] == '\\' and i + 1 < pattern.len) i += 1;
+    }
+    return pattern.len;
+}
+
+/// Where the group that opens at `start` ends (the index after its `)`), and
+/// whether it has a `|` of its own, outside nested groups.
+fn scanGroup(pattern: []const u8, start: usize) struct { end: usize, has_branches: bool } {
+    var depth: usize = 0;
+    var has_branches = false;
+    var i = start;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
+        if (c == '\\') {
+            i += 1;
+        } else switch (c) {
+            '[' => i = classClose(pattern, i),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return .{ .end = i + 1, .has_branches = has_branches };
+            },
+            '|' => if (depth == 1) {
+                has_branches = true;
+            },
+            else => {},
+        }
+    }
+    return .{ .end = pattern.len, .has_branches = has_branches };
+}
+
 fn isQuantifier(c: u8) bool {
     return c == '*' or c == '+' or c == '?' or c == '{';
 }
@@ -3103,6 +3147,8 @@ fn flushLiterals(
 ) !void {
     if (literals.items.len >= 3) {
         for (0..literals.items.len - 2) |j| {
+            // The index leaves out trigrams of whitespace only, so no file has one.
+            if (std.mem.findNone(u8, literals.items[j..][0..3], " \t\n\r") == null) continue;
             const tri = packTrigram(
                 normalizeChar(literals.items[j]),
                 normalizeChar(literals.items[j + 1]),
@@ -3145,6 +3191,15 @@ fn isWordChar(c: u8) bool {
 pub fn normalizeChar(c: u8) u8 {
     // Lowercase for case-insensitive trigram matching
     return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn isIndexWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Indexing skips trigrams made only of whitespace, so lookups must skip them too.
+fn isWhitespaceTrigram(s: []const u8) bool {
+    return isIndexWhitespace(s[0]) and isIndexWhitespace(s[1]) and isIndexWhitespace(s[2]);
 }
 
 fn emitSubToken(seg: []const u8, out: *std.ArrayList([]const u8), arena: std.mem.Allocator) !void {

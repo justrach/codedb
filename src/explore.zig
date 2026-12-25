@@ -1840,6 +1840,8 @@ fn rankingEnvFingerprint() u64 {
     return rankingEnvSnapshot().fp;
 }
 
+pub var debug_word_index_rebuild_hook: ?*const fn (*Explorer) void = null;
+
 pub const Explorer = struct {
     outlines: std.StringHashMap(FileOutline),
     dep_graph: DependencyGraph,
@@ -1873,6 +1875,11 @@ pub const Explorer = struct {
     /// caller is building the word index in parallel per-worker shards and will
     /// merge them after the commit loop (see watcher.initialScanWithWorkerCount).
     defer_word_index: bool = false,
+    word_index_build_mu: cio.Mutex = .{},
+    word_index_building: bool = false,
+    word_index_dirty: std.StringHashMapUnmanaged(void) = .empty,
+    word_index_dirty_lost: bool = false,
+    trigram_disk_reuse_blocked: bool = false,
     mu: cio.RwLock = .{},
     /// Per-file call-graph centrality (PageRank by default, or in-degree when
     /// CODEDB_IN_DEGREE_CENTRALITY is set). Built lazily, used as an additive
@@ -2121,6 +2128,7 @@ pub const Explorer = struct {
         if (self.co_change) |*cc| git.freeCoChange(cc, self.allocator);
         if (self.root_path) |p| self.allocator.free(p);
 
+        self.endWordIndexBuildLocked();
         self.word_index.deinit();
         self.trigram_index.deinit();
         self.skip_trigram_files.deinit();
@@ -2257,7 +2265,7 @@ pub const Explorer = struct {
         // indexFile wipes the old postings before adding new ones, and search
         // serves whatever the postings say. prior_content stays valid through
         // every fallible step because contents.put runs last.
-        errdefer if (full_index and !self.defer_word_index) {
+        errdefer if (full_index and !self.defer_word_index and self.word_index_complete) {
             if (prior_content) |old| {
                 self.word_index.indexFile(stable_path, old) catch {};
             } else {
@@ -2272,9 +2280,9 @@ pub const Explorer = struct {
             if (!self.word_index.enabled) self.word_index_complete = false;
             if (!self.word_index_complete) {
                 self.word_index_can_load_from_disk = false;
-            }
-            if (!self.defer_word_index) try self.word_index.indexFile(stable_path, content);
-            if (self.word_index_complete) {
+                self.noteWordIndexDirtyLocked(stable_path);
+            } else {
+                if (!self.defer_word_index) try self.word_index.indexFile(stable_path, content);
                 self.word_index_generation +%= 1;
             }
             if (!skip_trigram) {
@@ -2450,6 +2458,11 @@ pub const Explorer = struct {
                 }
             }
 
+            if (language == .rust and c == '\'' and i + 1 < content.len and content[i + 1] != '\\') {
+                const cp_len = std.unicode.utf8ByteSequenceLength(content[i + 1]) catch 1;
+                if (i + 1 + cp_len >= content.len or content[i + 1 + cp_len] != '\'') continue;
+            }
+
             // Check for strings
             if (c == '"' or c == '\'') {
                 in_string = c;
@@ -2510,12 +2523,28 @@ pub const Explorer = struct {
         }
 
         var last_body_line = line_start;
-        var ln = body_start;
+        var quote: u8 = 0;
+        var ln = line_start;
+        while (ln < body_start and ln <= total_lines) : (ln += 1) {
+            const lo = line_offsets[ln - 1];
+            const le = if (ln < total_lines) line_offsets[ln] else content.len;
+            quote = scanTripleQuote(content[lo..le], quote);
+        }
+        ln = body_start;
         while (ln <= total_lines) : (ln += 1) {
             const lo = line_offsets[ln - 1];
             const le = if (ln < total_lines) line_offsets[ln] else content.len;
             const line = content[lo..le];
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
+
+            if (quote != 0) {
+                if (lo == content.len) break;
+                if (countIndent(content, lo) <= sig_indent and (std.mem.startsWith(u8, trimmed, "def ") or std.mem.startsWith(u8, trimmed, "class ") or
+                    std.mem.startsWith(u8, trimmed, "async def ") or std.mem.startsWith(u8, trimmed, "@"))) break;
+                last_body_line = ln;
+                quote = scanTripleQuote(line, quote);
+                continue;
+            }
 
             // Blank lines and comments don't end the body
             if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "#")) {
@@ -2525,9 +2554,38 @@ pub const Explorer = struct {
             const indent = countIndent(content, lo);
             if (indent <= sig_indent) break;
             last_body_line = ln;
+            quote = scanTripleQuote(line, 0);
         }
 
         return if (last_body_line > line_start) last_body_line else line_start;
+    }
+
+    fn scanTripleQuote(line: []const u8, start: u8) u8 {
+        var quote = start;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+            if (c == '\\') {
+                i += 1;
+            } else if (quote != 0) {
+                if (c == quote and triple) {
+                    quote = 0;
+                    i += 2;
+                }
+            } else if (c == '#') {
+                break;
+            } else if ((c == '"' or c == '\'') and triple) {
+                quote = c;
+                i += 2;
+            } else if (c == '"' or c == '\'') {
+                i += 1;
+                while (i < line.len and line[i] != c and line[i] != '\n') : (i += 1) {
+                    if (line[i] == '\\') i += 1;
+                }
+            }
+        }
+        return quote;
     }
 
     fn findRubyEnd(content: []const u8, line_offsets: []const usize, line_start: u32, total_lines: u32) u32 {
@@ -2570,6 +2628,8 @@ pub const Explorer = struct {
         var prev_line_trimmed: []const u8 = "";
         var php_state: PhpParseState = .{};
         var in_py_docstring = false;
+        var py_triple: u8 = 0;
+        var py_quote: u8 = 0;
         var in_block_comment = false;
         var ocaml_comment_depth: u32 = 0;
         var in_go_import_block = false;
@@ -2580,23 +2640,12 @@ pub const Explorer = struct {
             var trimmed = std.mem.trim(u8, line, " \t");
 
             if (outline.language == .python) {
-                const has_dq = std.mem.indexOf(u8, trimmed, "\"\"\"");
-                const has_sq = std.mem.indexOf(u8, trimmed, "'''");
-                const has_triple = has_dq != null or has_sq != null;
-                if (in_py_docstring) {
-                    if (has_triple) in_py_docstring = false;
-                    continue;
-                }
-                if (has_triple) {
-                    // Check if triple quote appears twice (single-line docstring like """text""")
-                    const marker = if (has_dq != null) "\"\"\"" else "'''";
-                    const first_pos = if (has_dq) |p| p else has_sq.?;
-                    if (std.mem.indexOf(u8, trimmed[first_pos + 3 ..], marker) != null) {
-                        // Opens and closes on same line — skip as a single-line docstring
-                        continue;
-                    }
-                    in_py_docstring = true;
-                    continue;
+                const was_open = py_triple != 0 or py_quote != 0;
+                const start = pythonTripleQuoteStart(trimmed, &py_triple, &py_quote);
+                if (was_open) continue;
+                if (start) |s| {
+                    trimmed = std.mem.trimEnd(u8, trimmed[0..s], " \t");
+                    if (trimmed.len == 0) continue;
                 }
             }
 
@@ -2829,13 +2878,23 @@ pub const Explorer = struct {
     fn bumpSearchGen(self: *Explorer) void {
         _ = self.search_gen.fetchAdd(1, .release);
     }
+
+    /// During a cold literal search there is no outline to own this path.
+    /// Intern it for tier 3 without publishing a partial set of outlines.
+    pub fn addColdSearchFallback(self: *Explorer, path: []const u8) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.skip_trigram_files.put(try self.dep_graph.internString(path), {});
+        self.bumpSearchGen();
+    }
+
     /// Remove every skip_trigram_files entry the current trigram index
     /// covers. Caller must hold the EXCLUSIVE lock. Snapshot restore parks
     /// every file in the skip set (#507/#537 — it cannot know what a disk
     /// trigram index covers), so without this reconciliation tier 3
     /// content-scans the ENTIRE project on each fall-through query even
     /// though the loaded index already answers for those files. Keys are
-    /// borrowed from `outlines`, so removal never frees.
+    /// borrowed from `outlines` or interned, so removal never frees.
     fn pruneSkipTrigramLocked(self: *Explorer) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
@@ -2899,10 +2958,18 @@ pub const Explorer = struct {
         self.pruneSkipTrigramLocked();
     }
 
+    pub fn trigramCapBlocks(self: *Explorer, path: []const u8, cap: usize) bool {
+        self.mu.lockShared();
+        defer self.mu.unlockShared();
+        const heap = self.trigram_index.asHeap() orelse return false;
+        return heap.fileCount() >= cap and !self.trigram_index.containsFile(path);
+    }
+
     /// A snapshot and its sidecars are written separately. An interrupted scan
     /// can leave a newer sidecar with paths outside the restored project.
     /// Never prune the snapshot's fallback scan set using such a sidecar.
     pub fn reuseTrigramFromDisk(self: *Explorer, io: std.Io, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+        if (self.trigram_disk_reuse_blocked) return false;
         var loaded: AnyTrigramIndex = if (idx.MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |base|
             .{ .mmap = base }
         else blk: {
@@ -2979,60 +3046,163 @@ pub const Explorer = struct {
     /// by streaming source files from the project root when the content cache
     /// was capped during fast snapshot restore.
     pub fn rebuildWordIndex(self: *Explorer) !void {
-        const source_paths = blk: {
-            self.mu.lockShared();
-            defer self.mu.unlockShared();
-
-            if (self.contents.len() == self.outlines.count()) break :blk null;
-            if (self.io == null or self.root_dir == null) return error.WordIndexIncomplete;
-
-            var paths: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (paths.items) |path| self.allocator.free(path);
-                paths.deinit(self.allocator);
-            }
-            try paths.ensureTotalCapacity(self.allocator, self.outlines.count());
-            var iter = self.outlines.keyIterator();
-            while (iter.next()) |path_ptr| {
-                paths.appendAssumeCapacity(try self.allocator.dupe(u8, path_ptr.*));
-            }
-            break :blk try paths.toOwnedSlice(self.allocator);
+        self.word_index_build_mu.lock();
+        defer self.word_index_build_mu.unlock();
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.word_index_complete) return;
+            self.word_index_building = true;
+            self.word_index_dirty_lost = false;
+        }
+        var armed = true;
+        defer if (armed) {
+            self.mu.lock();
+            self.endWordIndexBuildLocked();
+            self.mu.unlock();
         };
+
+        var rebuilt = WordIndex.init(self.allocator);
+        var published = false;
+        defer if (!published) rebuilt.deinit();
+
+        var source_paths: ?[][]u8 = null;
         defer if (source_paths) |paths| {
             for (paths) |path| self.allocator.free(path);
             self.allocator.free(paths);
         };
-
-        var rebuilt = WordIndex.init(self.allocator);
-        errdefer rebuilt.deinit();
-
-        if (source_paths) |paths| {
-            const io = self.io orelse return error.WordIndexIncomplete;
-            const dir = self.root_dir orelse return error.WordIndexIncomplete;
-            const canonical_root = self.root_path orelse return error.WordIndexIncomplete;
-            for (paths) |path| {
-                const content = try project_file.readAllocNoFollowAtRoot(io, dir, canonical_root, path, self.allocator, .limited(64 * 1024 * 1024));
-                errdefer self.allocator.free(content);
-                try rebuilt.indexFile(path, content);
-                self.allocator.free(content);
-            }
-        } else {
+        {
             self.mu.lockShared();
             defer self.mu.unlockShared();
-            var iter = self.contents.iterator();
-            while (iter.next()) |entry| {
-                try rebuilt.indexFile(entry.key_ptr.*, entry.value_ptr.*);
+            if (self.contents.len() == self.outlines.count()) {
+                var iter = self.contents.iterator();
+                while (iter.next()) |entry| try rebuilt.indexFile(entry.key_ptr.*, entry.value_ptr.*);
+            } else {
+                if (self.io == null or self.root_dir == null) return error.WordIndexIncomplete;
+                var paths: std.ArrayList([]u8) = .empty;
+                errdefer {
+                    for (paths.items) |path| self.allocator.free(path);
+                    paths.deinit(self.allocator);
+                }
+                try paths.ensureTotalCapacity(self.allocator, self.outlines.count());
+                var iter = self.outlines.keyIterator();
+                while (iter.next()) |path_ptr| paths.appendAssumeCapacity(try self.allocator.dupe(u8, path_ptr.*));
+                source_paths = try paths.toOwnedSlice(self.allocator);
             }
         }
 
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.bumpSearchGen();
-        self.word_index.deinit();
-        self.word_index = rebuilt;
-        self.word_index_generation +%= 1;
-        self.word_index_complete = true;
-        self.word_index_can_load_from_disk = false;
+        if (source_paths) |paths| {
+            var read_any = false;
+            for (paths) |path| {
+                const content = (try self.readWordIndexSource(path)) orelse {
+                    self.mu.lock();
+                    defer self.mu.unlock();
+                    self.noteWordIndexDirtyLocked(path);
+                    continue;
+                };
+                defer self.allocator.free(content);
+                read_any = true;
+                try rebuilt.indexFile(path, content);
+            }
+            if (paths.len != 0 and !read_any) return error.WordIndexIncomplete;
+        }
+
+        if (builtin.is_test) {
+            if (debug_word_index_rebuild_hook) |hook| hook(self);
+        }
+
+        var round: usize = 0;
+        while (round < 8) : (round += 1) {
+            var batch: std.StringHashMapUnmanaged(void) = blk: {
+                self.mu.lock();
+                defer self.mu.unlock();
+                if (self.word_index_dirty.count() <= 64) break :blk .empty;
+                const taken = self.word_index_dirty;
+                self.word_index_dirty = .empty;
+                break :blk taken;
+            };
+            defer {
+                var owned = batch.keyIterator();
+                while (owned.next()) |key| self.allocator.free(key.*);
+                batch.deinit(self.allocator);
+            }
+            if (batch.count() == 0) break;
+            var keys = batch.keyIterator();
+            while (keys.next()) |key| try self.replayWordIndexPath(&rebuilt, key.*);
+        }
+
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.word_index_dirty_lost) return error.WordIndexIncomplete;
+            if (self.word_index_complete) return;
+            var keys = self.word_index_dirty.keyIterator();
+            while (keys.next()) |key| {
+                const path = key.*;
+                if (!self.outlines.contains(path)) {
+                    rebuilt.removeFile(path);
+                } else if (self.contents.get(path)) |content| {
+                    try rebuilt.indexFile(path, content);
+                } else if (try self.readWordIndexSource(path)) |content| {
+                    defer self.allocator.free(content);
+                    try rebuilt.indexFile(path, content);
+                } else {
+                    rebuilt.removeFile(path);
+                }
+            }
+            self.bumpSearchGen();
+            self.word_index.deinit();
+            self.word_index = rebuilt;
+            published = true;
+            self.word_index_generation +%= 1;
+            self.word_index_complete = true;
+            self.word_index_can_load_from_disk = false;
+            self.endWordIndexBuildLocked();
+            armed = false;
+        }
+    }
+
+    fn readWordIndexSource(self: *Explorer, path: []const u8) !?[]u8 {
+        const io = self.io orelse return null;
+        const dir = self.root_dir orelse return null;
+        const canonical_root = self.root_path orelse return null;
+        return project_file.readAllocNoFollowAtRoot(io, dir, canonical_root, path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => return err,
+            else => return null,
+        };
+    }
+
+    fn replayWordIndexPath(self: *Explorer, rebuilt: *WordIndex, path: []const u8) !void {
+        {
+            self.mu.lockShared();
+            defer self.mu.unlockShared();
+            if (!self.outlines.contains(path)) return rebuilt.removeFile(path);
+            if (self.contents.get(path)) |content| return rebuilt.indexFile(path, content);
+        }
+        const content = (try self.readWordIndexSource(path)) orelse return rebuilt.removeFile(path);
+        defer self.allocator.free(content);
+        try rebuilt.indexFile(path, content);
+    }
+
+    fn noteWordIndexDirtyLocked(self: *Explorer, path: []const u8) void {
+        if (!self.word_index_building) return;
+        const gop = self.word_index_dirty.getOrPut(self.allocator, path) catch {
+            self.word_index_dirty_lost = true;
+            return;
+        };
+        if (gop.found_existing) return;
+        gop.key_ptr.* = self.allocator.dupe(u8, path) catch {
+            _ = self.word_index_dirty.remove(path);
+            self.word_index_dirty_lost = true;
+            return;
+        };
+    }
+
+    fn endWordIndexBuildLocked(self: *Explorer) void {
+        self.word_index_building = false;
+        var keys = self.word_index_dirty.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.word_index_dirty.clearAndFree(self.allocator);
     }
 
     pub fn markWordIndexIncomplete(self: *Explorer, can_load_from_disk: bool) void {
@@ -3042,6 +3212,7 @@ pub const Explorer = struct {
         self.word_index = WordIndex.init(self.allocator);
         self.word_index_complete = false;
         self.word_index_can_load_from_disk = can_load_from_disk;
+        if (self.word_index_building) self.word_index_dirty_lost = true;
     }
 
     /// Declare that the current in-memory word_index holds the complete,
@@ -3218,7 +3389,8 @@ pub const Explorer = struct {
     pub fn replaceWordIndex(self: *Explorer, word_index: WordIndex) void {
         self.mu.lock();
         defer self.mu.unlock();
-        if (word_index.id_to_path.items.len != self.outlines.count() or
+        if (self.word_index_complete or !self.word_index_can_load_from_disk or
+            word_index.id_to_path.items.len != self.outlines.count() or
             !self.containsOutlinePaths(word_index.id_to_path.items))
         {
             var stale = word_index;
@@ -3250,7 +3422,7 @@ pub const Explorer = struct {
         self.contents.remove(path);
         self.content_hashes.invalidate(path);
         self.line_offsets.invalidate(path);
-        self.word_index.removeFile(path);
+        if (self.word_index_complete) self.word_index.removeFile(path) else self.noteWordIndexDirtyLocked(path);
         self.trigram_index.removeFile(path);
 
         if (self.outlines.fetchRemove(path)) |kv| {
@@ -4452,7 +4624,7 @@ pub const Explorer = struct {
         };
         if (raw_body.len == 0) return &.{};
         const body = allocator.dupe(u8, raw_body) catch return &.{};
-        const callees = codegraph.extractCallees(allocator, body) catch return &.{};
+        const callees = codegraph.extractCalleesForPath(allocator, body, path) catch return &.{};
 
         var refs: std.ArrayList(CalleeRef) = .empty;
         // Resolve each callee straight off the symbol index: we only need to know
@@ -9546,7 +9718,7 @@ const code_char_freq: [256]u8 = blk: {
     break :blk t;
 };
 
-fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
+pub fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
 
@@ -9681,6 +9853,144 @@ fn pathHasSegmentIgnoreCase(path: []const u8, segment: []const u8) bool {
 }
 fn startsWith(haystack: []const u8, needle: []const u8) bool {
     return std.mem.startsWith(u8, haystack, needle);
+}
+
+const py_f_flag: u8 = 0x80;
+const py_raw_flag: u8 = 0x40;
+const py_field_depth_max: u8 = 8;
+
+fn pythonStringFlags(line: []const u8, quote_at: usize) u8 {
+    var i = quote_at;
+    var seen_f = false;
+    var seen_r = false;
+    var n: usize = 0;
+    while (i > 0 and n < 3) {
+        const p = line[i - 1];
+        switch (p) {
+            'f', 'F' => seen_f = true,
+            'r', 'R' => seen_r = true,
+            'b', 'B', 'u', 'U' => {},
+            else => break,
+        }
+        i -= 1;
+        n += 1;
+    }
+    if (i > 0 and (std.ascii.isAlphanumeric(line[i - 1]) or line[i - 1] == '_')) return 0;
+    if (!seen_f) return 0;
+    return py_f_flag | (if (seen_r) py_raw_flag else 0);
+}
+
+fn pythonStringEnd(line: []const u8, from: usize, delim: u8, triple: bool, flags: u8, depth: u8, cont: *bool) ?usize {
+    const is_f = flags & py_f_flag != 0;
+    const raw_f = is_f and flags & py_raw_flag != 0;
+    var i = from;
+    while (i < line.len) {
+        const c = line[i];
+        if (c == '\\' and raw_f and i + 1 < line.len and line[i + 1] == '{') {
+            i += 1;
+        } else if (c == '\\') {
+            if (i + 1 >= line.len) {
+                cont.* = true;
+                return null;
+            }
+            i += 2;
+        } else if (is_f and c == '{' and depth < py_field_depth_max) {
+            if (i + 1 < line.len and line[i + 1] == '{') {
+                i += 2;
+            } else {
+                i = pythonFieldEnd(line, i + 1, depth + 1);
+            }
+        } else if (c == delim) {
+            if (!triple) return i + 1;
+            if (i + 2 < line.len and line[i + 1] == c and line[i + 2] == c) return i + 3;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return null;
+}
+
+fn pythonFieldEnd(line: []const u8, from: usize, depth: u8) usize {
+    var i = from;
+    var braces: usize = 1;
+    var parens: usize = 0;
+    var in_spec = false;
+    var cont = false;
+    while (i < line.len) {
+        const c = line[i];
+        if (in_spec) {
+            if (c == '{' and depth < py_field_depth_max) {
+                i = pythonFieldEnd(line, i + 1, depth + 1);
+            } else if (c == '}') {
+                return i + 1;
+            } else {
+                i += 1;
+            }
+        } else if (c == '"' or c == '\'') {
+            const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+            const flags = pythonStringFlags(line, i);
+            i = pythonStringEnd(line, if (triple) i + 3 else i + 1, c, triple, flags, depth, &cont) orelse return line.len;
+        } else if (c == '{') {
+            braces += 1;
+            i += 1;
+        } else if (c == '}') {
+            braces -= 1;
+            i += 1;
+            if (braces == 0) return i;
+        } else if (c == '(' or c == '[') {
+            parens += 1;
+            i += 1;
+        } else if (c == ')' or c == ']') {
+            if (parens > 0) parens -= 1;
+            i += 1;
+        } else if (c == ':' and parens == 0 and braces == 1) {
+            in_spec = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return line.len;
+}
+
+fn pythonTripleQuoteStart(raw: []const u8, open: *u8, carry: *u8) ?usize {
+    const line = std.mem.trimEnd(u8, raw, "\r");
+    var first: ?usize = null;
+    var i: usize = 0;
+    var cont = false;
+    const was_quote = carry.*;
+    carry.* = 0;
+    if (open.* != 0) {
+        const delim = open.* & 0x3f;
+        const end = pythonStringEnd(line, 0, delim, true, open.* & (py_f_flag | py_raw_flag), 0, &cont) orelse return null;
+        open.* = 0;
+        i = end;
+    } else if (was_quote != 0) {
+        const delim = was_quote & 0x3f;
+        const end = pythonStringEnd(line, 0, delim, false, was_quote & (py_f_flag | py_raw_flag), 0, &cont) orelse {
+            if (cont) carry.* = was_quote;
+            return null;
+        };
+        i = end;
+    }
+    while (i < line.len) {
+        const c = line[i];
+        if (c == '#') break;
+        if (c != '"' and c != '\'') {
+            i += 1;
+            continue;
+        }
+        const triple = i + 2 < line.len and line[i + 1] == c and line[i + 2] == c;
+        const flag = pythonStringFlags(line, i);
+        if (triple and first == null) first = i;
+        cont = false;
+        i = pythonStringEnd(line, if (triple) i + 3 else i + 1, c, triple, flag, 0, &cont) orelse {
+            if (triple) open.* = c | flag else if (cont) carry.* = c | flag;
+            break;
+        };
+    }
+    return first;
 }
 
 fn appendOutlineSymbol(

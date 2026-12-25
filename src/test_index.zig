@@ -1344,11 +1344,42 @@ test "issue-628: alternation with a no-trigram branch falls back to scan-all" {
     try testing.expectEqual(@as(usize, 1), q3.or_groups.len);
 }
 
+test "issue-819: decomposeRegex requires only what every match of a group has" {
+    // The group has branches or can be left out: only what follows is required
+    inline for (.{ "(get|set)abc", "(?:get|set)abc", "(foo)?abc", "(foo)*abc", "(foo){0,2}abc", "(x(foo|bar)y)abc", "([|)]foo|bar)abc", "(\\)foo|bar)abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('a', 'b', 'c')}, q.and_trigrams);
+    }
+
+    // Every match has the group: its text is required
+    inline for (.{ "(foo)abc", "(?:foo)abc", "(foo)+abc", "((foo))abc", "(foo)(a|b)?abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{
+            packTrigram('f', 'o', 'o'),
+            packTrigram('a', 'b', 'c'),
+        }, q.and_trigrams);
+    }
+}
+
 test "decomposeRegex: quantifier removes preceding char" {
     var q = try decomposeRegex("hel+o", testing.allocator);
     defer q.deinit();
     // "he" then "o" — + removes 'l', neither segment >= 3
     try testing.expectEqual(@as(usize, 0), q.and_trigrams.len);
+}
+
+test "issue-818: decomposeRegex skips a counted quantifier after a class or an escape" {
+    inline for (.{ "\\d{4}abc", "\\d{2,4}abc", "[0-9]{4}abc", ".{3,}abc", "\\.{2}abc", "\\d+?abc", "x\\.*abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('a', 'b', 'c')}, q.and_trigrams);
+    }
+
+    var date = try decomposeRegex("\\d{4}-\\d{2}", testing.allocator);
+    defer date.deinit();
+    try testing.expectEqual(@as(usize, 0), date.and_trigrams.len);
 }
 
 test "decomposeRegex: escaped literal preserved" {
@@ -1370,6 +1401,41 @@ test "decomposeRegex: backslash-w breaks chain" {
     defer q.deinit();
     // "abc" = 1 trigram, "def" = 1 trigram
     try testing.expectEqual(@as(usize, 2), q.and_trigrams.len);
+}
+
+test "issue-813: decomposeRegex reads escaped control characters as themselves" {
+    var q = try decomposeRegex("\\tif\\r\\nx", testing.allocator);
+    defer q.deinit();
+    // "\tif\r\nx": \ti, if and what follows, up to \r\nx
+    try testing.expectEqualSlices(Trigram, &.{
+        packTrigram('\t', 'i', 'f'),
+        packTrigram('i', 'f', '\r'),
+        packTrigram('f', '\r', '\n'),
+        packTrigram('\r', '\n', 'x'),
+    }, q.and_trigrams);
+}
+
+test "issue-813: decomposeRegex requires nothing of other escaped letters and digits" {
+    inline for (.{ "\\Adef", "\\0def", "\\fdef", "\\vdef", "\\xdef" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('d', 'e', 'f')}, q.and_trigrams);
+    }
+}
+
+test "issue-813: decomposeRegex skips the whitespace-only trigrams the index leaves out" {
+    var q = try decomposeRegex("\\t\\t\\tif", testing.allocator);
+    defer q.deinit();
+    try testing.expectEqualSlices(Trigram, &.{
+        packTrigram('\t', '\t', 'i'),
+        packTrigram('\t', 'i', 'f'),
+    }, q.and_trigrams);
+
+    // A branch without trigrams cannot be prefiltered, so nothing is
+    var alt = try decomposeRegex("\\t\\t\\t|return", testing.allocator);
+    defer alt.deinit();
+    try testing.expectEqual(@as(usize, 0), alt.and_trigrams.len);
+    try testing.expectEqual(@as(usize, 0), alt.or_groups.len);
 }
 
 test "candidatesRegex: finds files with AND trigrams" {
@@ -4352,4 +4418,40 @@ test "issue-748: event reconciliation bounds quiet and skipped-file filesystem w
         try watcher.incrementalDiffEvents(io, &store, &explorer, queue, &known, &dirs, root, testing.allocator, arena.allocator(), &dirty);
     }
     try testing.expect(known.contains("src/deep/nested/a.py"));
+}
+
+test "issue-812: heap and mmap candidates skip whitespace-only query trigrams" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("src/a.py", "def nested():\n    deep = 2\n");
+    try explorer.indexFile("src/b.py", "def other():\n    return 1\n");
+
+    const heap_results = explorer.trigram_index.candidates("    deep", allocator) orelse
+        return error.NoCandidates;
+    try testing.expectEqual(@as(usize, 1), heap_results.len);
+    try testing.expectEqualStrings("src/a.py", heap_results[0]);
+    try testing.expect(explorer.trigram_index.candidates("    ", allocator) == null);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp_dir.dir.realPathFile(io, ".", &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    try explorer.trigram_index.writeToDisk(io, tmp_path, null);
+
+    var mmap_idx = MmapTrigramIndex.initFromDisk(io, tmp_path, testing.allocator) orelse
+        return error.MmapInitFailed;
+    defer mmap_idx.deinit();
+
+    const mmap_results = mmap_idx.candidates("    deep", allocator) orelse
+        return error.NoCandidates;
+    try testing.expectEqual(@as(usize, 1), mmap_results.len);
+    try testing.expectEqualStrings("src/a.py", mmap_results[0]);
+    try testing.expect(mmap_idx.candidates("    ", allocator) == null);
 }

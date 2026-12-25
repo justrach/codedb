@@ -100,6 +100,78 @@ test "issue-725: scoped edges resolve imports and skip same-language ambiguity" 
     try testing.expectEqual(@as(usize, 0), ambiguous_edges.items.len);
 }
 
+test "issue-783: codegraph: Rust lifetime apostrophe hides every later call" {
+    const body =
+        \\fn parse<'a>(src: &'a str) -> Token<'a> {
+        \\    let t = lex(src);
+        \\    finish(t)
+        \\}
+    ;
+    const callees = try codegraph.extractCalleesForPath(testing.allocator, body, "src/lib.rs");
+    defer testing.allocator.free(callees);
+    var found_lex = false;
+    var found_finish = false;
+    for (callees) |c| {
+        if (std.mem.eql(u8, c.name, "lex")) found_lex = true;
+        if (std.mem.eql(u8, c.name, "finish")) found_finish = true;
+    }
+    try testing.expect(found_lex);
+    try testing.expect(found_finish);
+
+    const funcs = [_]codegraph.FuncInput{
+        .{ .id = 0, .body = body, .path = "src/lib.rs" },
+        .{ .id = 1, .body = "", .path = "src/lib.rs" },
+    };
+    const paths = [_][]const u8{ "src/lib.rs", "src/lib.rs" };
+    const groups = [_]u8{ 1, 1 };
+    const lex_ids = [_]codegraph.NodeId{1};
+    var resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+    defer resolve.deinit();
+    try resolve.put("lex", &lex_ids);
+    var edges = try codegraph.buildEdgesScoped(testing.allocator, &funcs, &resolve, &paths, &groups, false);
+    defer edges.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), edges.items.len);
+    var approx = try codegraph.buildEdgesApproximate(testing.allocator, &funcs, &resolve, &groups, false);
+    defer approx.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), approx.items.len);
+
+    const unit_bodies = [_][]const u8{
+        "fn scan(&self, marker: &'ctx ()) { token(); }",
+        "fn scan(&self, marker: &'r#ctx ()) { token(); }",
+        "fn scan(&self, marker: &'λctx ()) { token(); }",
+        "fn scan(&self, marker: &'r#λctx ()) { token(); }",
+    };
+    for (unit_bodies) |unit_body| {
+        const unit = try codegraph.extractCalleesForPath(testing.allocator, unit_body, "src/lib.rs");
+        defer testing.allocator.free(unit);
+        var found_token = false;
+        for (unit) |c| {
+            try testing.expect(!std.mem.eql(u8, c.name, "ctx"));
+            if (std.mem.eql(u8, c.name, "token")) found_token = true;
+        }
+        try testing.expect(found_token);
+        const unit_funcs = [_]codegraph.FuncInput{
+            .{ .id = 0, .body = unit_body, .path = "src/lib.rs" },
+            .{ .id = 1, .body = "", .path = "src/lib.rs" },
+        };
+        const ctx_ids = [_]codegraph.NodeId{1};
+        var ctx_resolve = std.StringHashMap([]const codegraph.NodeId).init(testing.allocator);
+        defer ctx_resolve.deinit();
+        try ctx_resolve.put("ctx", &ctx_ids);
+        var ctx_edges = try codegraph.buildEdgesScoped(testing.allocator, &unit_funcs, &ctx_resolve, &paths, &groups, false);
+        defer ctx_edges.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), ctx_edges.items.len);
+        var ctx_approx = try codegraph.buildEdgesApproximate(testing.allocator, &unit_funcs, &ctx_resolve, &groups, false);
+        defer ctx_approx.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), ctx_approx.items.len);
+    }
+
+    const py = try codegraph.extractCalleesForPath(testing.allocator, "x = 'foo(bar)'\nreal()\n", "app.py");
+    defer testing.allocator.free(py);
+    try testing.expectEqual(@as(usize, 1), py.len);
+    try testing.expectEqualStrings("real", py[0].name);
+}
+
 test "issue-725: scoped edges prefer the longest exact import qualifier" {
     const imports = [_]codegraph.ImportBinding{
         .{ .alias = "zigrep", .target_path = "zigrep/src/root.zig" },
@@ -554,6 +626,31 @@ test "issue-685: document graph tracks incremental targets updates removals and 
     try explorer.indexFile("docs/a.md", "[B](b.md)\n");
     explorer.removeFile("docs/b.md");
     try testing.expectEqual(@as(usize, 0), explorer.document_graph.getForwardDeps("docs/a.md").?.len);
+}
+
+test "issue-790: markdown_graph: shorter inner fence does not close a longer code fence" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("docs/b.md", "b\n");
+    try explorer.indexFile("docs/c.md", "c\n");
+    try explorer.indexFile("docs/a.md", "````md\n```\n[B](b.md)\n```\n````\n[C](c.md)\n");
+
+    const links = explorer.document_graph.getForwardDeps("docs/a.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), links.len);
+    try testing.expectEqualStrings("docs/c.md", links[0]);
+
+    try explorer.indexFile("docs/e.md", "e\n");
+    try explorer.indexFile("docs/d.md", "```\n~~~\n[B](b.md)\n```zig\n[B](b.md)\n```\n[C](c.md)\n```\n[B](b.md)\n```\n[E](e.md)\n");
+    const guarded = explorer.document_graph.getForwardDeps("docs/d.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), guarded.len);
+    try testing.expectEqualStrings("docs/c.md", guarded[0]);
+    try testing.expectEqualStrings("docs/e.md", guarded[1]);
+
+    try explorer.indexFile("docs/f.md", "1. step\n\n    ```sh\n    [B](b.md)\n    ```\n[C](c.md)\n");
+    const listed = explorer.document_graph.getForwardDeps("docs/f.md") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("docs/c.md", listed[0]);
 }
 
 test "issue-685: dense document traversal is capped at 64 results" {
@@ -1337,6 +1434,28 @@ test "extractLines: compact on all-comment file returns empty" {
     try testing.expect(result.len == 0);
 }
 
+test "issue-819: a regex with a group finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "setValue(barbaz)\n");
+    try explorer_inst.indexFile("src/b.py", "PATTERN = '(get|set)Value'\n");
+    try explorer_inst.indexFile("src/c.py", "foo = 1\nprefix = ':set'\n");
+
+    inline for (.{ "(get|set)Value", "(foo)?barbaz", "(?:set)Value" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/a.py", results[0].path);
+    }
+}
+
 test "explorer: searchContentRegex end-to-end" {
     var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer_inst.deinit();
@@ -1364,6 +1483,28 @@ test "explorer: searchContentRegex end-to-end" {
     }
     try testing.expect(found1);
     try testing.expect(found2);
+}
+
+test "issue-813: a regex with an escaped tab finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "def getValue():\n\treturn 17\n");
+    try explorer_inst.indexFile("src/b.py", "def street():\n    return \"tree\"\n");
+
+    // The second is \f, which nanoregex matches as the letter f
+    inline for (.{ "\\treturn", "de\\f getValue" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/a.py", results[0].path);
+    }
 }
 
 test "explorer: searchContentRegex no match" {
@@ -1550,6 +1691,31 @@ test "issue-224: Python def line_end covers full body" {
     const sym = results[0].symbol;
     try testing.expectEqual(@as(u32, 1), sym.line_start);
     try testing.expectEqual(@as(u32, 3), sym.line_end);
+}
+
+test "issue-786: explore: Python def line_end stops at column-0 line inside triple-quoted string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    const cases = [_]struct { path: []const u8, src: []const u8, name: []const u8, end: u32 }{
+        .{ .path = "a.py", .name = "build_query", .end = 6, .src = "def build_query(table):\n    sql = \"\"\"\nSELECT *\nFROM t\n\"\"\"\n    return sql.format(table)\n\ndef other():\n    pass\n" },
+        .{ .path = "b.py", .name = "quoted", .end = 3, .src = "def quoted():\n    x = \"'''\"  # \"\"\"\n    return x\nFLAG = 1\n" },
+        .{ .path = "c.py", .name = "escaped", .end = 2, .src = "def escaped():\n    s = \"\"\"a\\\"\"\"b\"\"\"\nFLAG = 1\n" },
+        .{ .path = "d.py", .name = "unclosed", .end = 3, .src = "def unclosed():\n    s = \"\"\"\n    text\ndef next_fn():\n    pass\n" },
+        .{ .path = "e.py", .name = "eof_open", .end = 3, .src = "def eof_open():\n    s = \"\"\"\n    text\n" },
+        .{ .path = "f.py", .name = "sig_default", .end = 6, .src = "def sig_default(\n    s: str = \"\"\"first\nsecond\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+        .{ .path = "g.py", .name = "sig_swallow", .end = 6, .src = "def sig_swallow(\n    s: str = \"\"\"first\n    second\n    \"\"\",\n    ):\n    return s\nFLAG = 1\n" },
+    };
+    for (cases) |case| {
+        try explorer.indexFile(case.path, case.src);
+        const results = try explorer.findAllSymbols(case.name, alloc);
+        defer alloc.free(results);
+        try testing.expect(results.len == 1);
+        try testing.expectEqual(case.end, results[0].symbol.line_end);
+    }
 }
 
 test "issue-108: detectLanguage handles .tf and .tfvars" {
@@ -2891,6 +3057,27 @@ test "resolveCallees: resolves call sites in a function body to their definition
     try testing.expect(saw_other);
 }
 
+test "issue-818: a counted quantifier after a class finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/dates.py", "released = '2026-12-25'\n");
+    try explorer_inst.indexFile("src/pattern.py", "DATE = '[0-9]{4}-[0-9]{2}'\n");
+
+    inline for (.{ "\\d{4}-\\d{2}", "[0-9]{4}-[0-9]{2}" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/dates.py", results[0].path);
+    }
+}
+
 test "issue-528: searchContentRegex surfaces invalid regex as error" {
     var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer_inst.deinit();
@@ -3721,4 +3908,382 @@ test "disk-backed line ranges do not reuse offsets for changed content" {
     defer changed.deinit(testing.allocator);
     try testing.expect(try ex.appendLineRange("fallback.zig", 2, 3, "       ", testing.allocator, &changed));
     try testing.expectEqualStrings("           2 | bbbb\n           3 | c\n", changed.items);
+}
+
+test "issue-794: explore: Python def with a triple-quoted string on its own line is not indexed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("t.py",
+        \\def greet():  """Say hi."""
+    );
+
+    const results = try explorer.findAllSymbols("greet", alloc);
+    defer alloc.free(results);
+    try testing.expectEqual(@as(usize, 1), results.len);
+}
+
+test "issue-795: explore: triple quote inside an ordinary Python string hides later defs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("t.py",
+        \\FENCE = '"""'
+        \\
+        \\def after():
+        \\    return 1
+    );
+
+    const results = try explorer.findAllSymbols("after", alloc);
+    defer alloc.free(results);
+    try testing.expectEqual(@as(usize, 1), results.len);
+
+    try explorer.indexFile("u.py",
+        \\X = '''
+        \\a """ b
+        \\def hidden():
+        \\'''
+        \\def visible():
+        \\    return 1
+    );
+
+    const hidden = try explorer.findAllSymbols("hidden", alloc);
+    defer alloc.free(hidden);
+    try testing.expectEqual(@as(usize, 0), hidden.len);
+    const visible = try explorer.findAllSymbols("visible", alloc);
+    defer alloc.free(visible);
+    try testing.expectEqual(@as(usize, 1), visible.len);
+
+    try explorer.indexFile("v.py",
+        \\text = "prefix \
+        \\it's '''quoted'''"
+        \\def continued():
+        \\    pass
+    );
+
+    const continued = try explorer.findAllSymbols("continued", alloc);
+    defer alloc.free(continued);
+    try testing.expectEqual(@as(usize, 1), continued.len);
+}
+
+test "issue-795: explore: quotes inside Python f-string replacement fields do not open docstrings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("a.py",
+        \\text = f"{"""hello"""}"
+        \\def visible_a():
+        \\    pass
+    );
+    try explorer.indexFile("b.py",
+        \\text = f"{'"""'}"
+        \\def visible_b():
+        \\    pass
+    );
+    try explorer.indexFile("c.py",
+        \\text = Rf"{f'{"""x"""}'}"
+        \\def visible_c():
+        \\    pass
+    );
+    try explorer.indexFile("d.py",
+        \\text = f"{{"""
+        \\def visible_d():
+        \\    pass
+    );
+    try explorer.indexFile("e.py",
+        \\text = f"""{{
+        \\def hidden_e():
+        \\"""
+        \\def visible_e():
+        \\    pass
+    );
+    try explorer.indexFile("f.py",
+        \\text = f"{x:'>10}"
+        \\def visible_f():
+        \\    pass
+    );
+
+    const names = [_][]const u8{ "visible_a", "visible_b", "visible_c", "visible_d", "visible_e", "visible_f" };
+    for (names) |name| {
+        const found = try explorer.findAllSymbols(name, alloc);
+        defer alloc.free(found);
+        try testing.expectEqual(@as(usize, 1), found.len);
+    }
+    const hidden = try explorer.findAllSymbols("hidden_e", alloc);
+    defer alloc.free(hidden);
+    try testing.expectEqual(@as(usize, 0), hidden.len);
+}
+
+test "issue-795: explore: raw f-string backslash does not escape a replacement field brace" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    try explorer.indexFile("a.py",
+        \\text = rf"\{"""hello"""}"
+        \\def visible_a():
+        \\    pass
+    );
+    try explorer.indexFile("b.py",
+        \\text = FR'\{'''x'''}'
+        \\def visible_b():
+        \\    pass
+    );
+    try explorer.indexFile("c.py",
+        \\text = f"\"{x}"
+        \\def visible_c():
+        \\    pass
+    );
+
+    const names = [_][]const u8{ "visible_a", "visible_b", "visible_c" };
+    for (names) |name| {
+        const found = try explorer.findAllSymbols(name, alloc);
+        defer alloc.free(found);
+        try testing.expectEqual(@as(usize, 1), found.len);
+    }
+}
+
+test "issue-795: explore: hostile nested Python f-string fields terminate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var explorer = Explorer.init(alloc, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+
+    var nested: std.ArrayList(u8) = .empty;
+    try nested.appendSlice(alloc, "x = ");
+    for (0..200) |_| try nested.appendSlice(alloc, "f\"{");
+    try nested.appendSlice(alloc, "\ndef after():\n    pass\n");
+    try explorer.indexFile("h.py", nested.items);
+
+    var braces: std.ArrayList(u8) = .empty;
+    try braces.appendSlice(alloc, "x = f\"");
+    for (0..5000) |_| try braces.append(alloc, '{');
+    try braces.appendSlice(alloc, "\ndef later():\n    pass\n");
+    try explorer.indexFile("i.py", braces.items);
+
+    const after = try explorer.findAllSymbols("later", alloc);
+    defer alloc.free(after);
+    try testing.expectEqual(@as(usize, 1), after.len);
+}
+
+test "issue-800: word index rebuild keeps files indexed while it runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+
+    var filler: std.ArrayList(u8) = .empty;
+    defer filler.deinit(testing.allocator);
+    for (0..1500) |_| try filler.appendSlice(testing.allocator, "def fillerword():\n    return fillervalue\n");
+    for (0..24) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "base{d}.py", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = filler.items });
+        try explorer.indexFile(name, filler.items);
+    }
+    explorer.releaseContents();
+
+    const Rebuild = struct {
+        explorer: *Explorer,
+        started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(ctx: *@This()) void {
+            ctx.started.store(true, .release);
+            ctx.explorer.rebuildWordIndex() catch {};
+        }
+    };
+    for (0..12) |attempt| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "late{d}.py", .{attempt});
+        var word_buf: [32]u8 = undefined;
+        const word = try std.fmt.bufPrint(&word_buf, "lateword{c}", .{@as(u8, 'a' + @as(u8, @intCast(attempt)))});
+        var content_buf: [64]u8 = undefined;
+        const content = try std.fmt.bufPrint(&content_buf, "def {s}():\n    return 1\n", .{word});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = content });
+
+        explorer.markWordIndexIncomplete(false);
+        var ctx = Rebuild{ .explorer = &explorer };
+        const thread = try std.Thread.spawn(.{}, Rebuild.run, .{&ctx});
+        while (!ctx.started.load(.acquire)) std.atomic.spinLoopHint();
+        cio.sleepMs(2);
+        try explorer.indexFile(name, content);
+        thread.join();
+
+        try testing.expect(explorer.wordIndexIsComplete());
+        try testing.expect(explorer.word_index.search(word).len > 0);
+    }
+}
+
+test "issue-801: word index rebuild survives an indexed file that can no longer be read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+    const kept = "def keptword():\n    return 1\n";
+    const gone = "def goneword():\n    return 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.py", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone.py", .data = gone });
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try explorer.indexFile("kept.py", kept);
+    try explorer.indexFile("gone.py", gone);
+    explorer.releaseContents();
+    explorer.markWordIndexIncomplete(false);
+    try tmp.dir.deleteFile(io, "gone.py");
+
+    try explorer.rebuildWordIndex();
+    try testing.expect(explorer.wordIndexIsComplete());
+    try testing.expect(explorer.word_index.search("keptword").len > 0);
+}
+
+test "word index rebuild replays changes made while it runs" {
+    const Hook = struct {
+        var extra: usize = 0;
+        fn run(ex: *Explorer) void {
+            ex.indexFile("late.py", "def lateword():\n    return 4\n") catch {};
+            ex.indexFile("changed.py", "def newword():\n    return 5\n") catch {};
+            ex.removeFile("gone.py");
+            for (0..extra) |i| {
+                var name_buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&name_buf, "bulk{d}.py", .{i}) catch return;
+                ex.indexFile(name, "def bulkword():\n    return 6\n") catch {};
+            }
+        }
+    };
+    explore.debug_word_index_rebuild_hook = Hook.run;
+    defer explore.debug_word_index_rebuild_hook = null;
+
+    for ([_]usize{ 0, 80 }) |extra| {
+        Hook.extra = extra;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+        var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+        defer explorer.deinit();
+        try explorer.setRoot(io, root);
+
+        const fixtures = [_][2][]const u8{
+            .{ "stay.py", "def stayword():\n    return 1\n" },
+            .{ "changed.py", "def oldword():\n    return 2\n" },
+            .{ "gone.py", "def goneword():\n    return 3\n" },
+        };
+        for (fixtures) |fixture| {
+            try tmp.dir.writeFile(io, .{ .sub_path = fixture[0], .data = fixture[1] });
+            try explorer.indexFile(fixture[0], fixture[1]);
+        }
+        explorer.releaseContents();
+        explorer.markWordIndexIncomplete(false);
+
+        try explorer.rebuildWordIndex();
+        try testing.expect(explorer.wordIndexIsComplete());
+        try testing.expect(explorer.word_index.search("stayword").len > 0);
+        try testing.expect(explorer.word_index.search("lateword").len > 0);
+        try testing.expect(explorer.word_index.search("newword").len > 0);
+        try testing.expectEqual(@as(usize, 0), explorer.word_index.search("oldword").len);
+        try testing.expectEqual(@as(usize, 0), explorer.word_index.search("goneword").len);
+        try testing.expectEqual(extra, explorer.word_index.search("bulkword").len);
+    }
+}
+
+test "word index rebuild indexes a file that became readable again while it ran" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+    const kept = "def keptword():\n    return 1\n";
+    const back = "def backword():\n    return 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.py", .data = kept });
+    try tmp.dir.writeFile(io, .{ .sub_path = "back.py", .data = back });
+
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+    try explorer.setRoot(io, root);
+    try explorer.indexFile("kept.py", kept);
+    try explorer.indexFile("back.py", back);
+    explorer.releaseContents();
+    explorer.markWordIndexIncomplete(false);
+    try tmp.dir.deleteFile(io, "back.py");
+
+    const Hook = struct {
+        var dir: std.Io.Dir = undefined;
+        fn run(_: *Explorer) void {
+            dir.writeFile(io, .{ .sub_path = "back.py", .data = "def backword():\n    return 2\n" }) catch {};
+        }
+    };
+    Hook.dir = tmp.dir;
+    explore.debug_word_index_rebuild_hook = Hook.run;
+    defer explore.debug_word_index_rebuild_hook = null;
+
+    try explorer.rebuildWordIndex();
+    try testing.expect(explorer.wordIndexIsComplete());
+    try testing.expect(explorer.word_index.search("keptword").len > 0);
+    try testing.expect(explorer.word_index.search("backword").len > 0);
+}
+
+test "issue-781: explore: Rust lifetime quote breaks findBraceEnd line_end" {
+    var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer.deinit();
+
+    try explorer.indexFile("lt.rs",
+        \\pub fn first<'a>(s: &'a str) -> &'a str {
+        \\    let n = s.len();
+        \\    &s[..n]
+        \\}
+        \\
+        \\pub fn second() -> u32 {
+        \\    let x = 1;
+        \\    x + 1
+        \\}
+        \\
+        \\pub fn third() {
+        \\    let c = '{';
+        \\    let d = '}';
+        \\    'outer: loop { break 'outer; }
+        \\}
+    );
+
+    var outline = (try explorer.getOutline("lt.rs", testing.allocator)).?;
+    defer outline.deinit();
+    var first_end: u32 = 0;
+    var second_end: u32 = 0;
+    var third_end: u32 = 0;
+    for (outline.symbols.items) |s| {
+        if (std.mem.eql(u8, s.name, "first")) first_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "second")) second_end = s.line_end;
+        if (std.mem.eql(u8, s.name, "third")) third_end = s.line_end;
+    }
+    try testing.expectEqual(@as(u32, 9), second_end);
+    try testing.expectEqual(@as(u32, 4), first_end);
+    try testing.expectEqual(@as(u32, 15), third_end);
+}
+
+test "issue-812: a literal with a run of whitespace still matches" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "def nested():\n    deep = 2\n");
+
+    const results = try explorer_inst.searchContent("    deep", testing.allocator, 10);
+    defer {
+        for (results) |r| {
+            testing.allocator.free(r.line_text);
+            testing.allocator.free(r.path);
+        }
+        testing.allocator.free(results);
+    }
+    try testing.expectEqual(@as(usize, 1), results.len);
 }

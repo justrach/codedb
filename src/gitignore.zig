@@ -112,7 +112,7 @@ fn nextSegment(s: []const u8, start: usize) ?Segment {
 fn matchSegs(pattern: []const u8, pattern_at: usize, path: []const u8, path_at: usize) bool {
     const pat = nextSegment(pattern, pattern_at) orelse return nextSegment(path, path_at) == null;
     if (std.mem.eql(u8, pat.value, "**")) {
-        if (nextSegment(pattern, pat.next) == null) return true;
+        if (nextSegment(pattern, pat.next) == null) return nextSegment(path, path_at) != null;
         if (matchSegs(pattern, pat.next, path, path_at)) return true;
         var cursor = path_at;
         while (nextSegment(path, cursor)) |segment| {

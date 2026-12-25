@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.5868 - 2026-12-25
+
+- Reduce idle MCP CPU and memory use by bounding watcher work, avoiding repeated indexing of unchanged files, and letting the telemetry thread sleep between syncs.
+- Keep search results current across edits, restarts, and index rebuilds. First searches now find short literals, regex matches, and text in source files up to 2 MiB.
+- Fix searches with indentation, escaped tabs, counted repetitions, optional groups, and alternatives.
+- Correct Python outlines, Rust call sites, Markdown fences, ignore rules, Git history for subdirectories, and snapshot JSON escaping.
+
 ## 0.2.5867 - 2026-12-12
 
 - Read a live file from the CLI without scanning the repository, loading an index or launching a daemon. Finite line ranges stop at the last needed block.

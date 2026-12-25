@@ -29,7 +29,7 @@ const project_file = @import("project_file.zig");
 /// distrusts the tool and reverts to grep/read_file loops, doubling tokens).
 /// A walk+stat of the tree is a few ms and early-exits on the first drifted
 /// file; conservative (returns not-stale) on any IO error.
-fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, current_git_head: ?[40]u8, canonical_root: []const u8, allocator: std.mem.Allocator) bool {
     // Stat the newest available snapshot. The central cache is authoritative
     // for read-only checkouts, while a newer in-repo snapshot remains a valid
     // explicit refresh. This must match loadBestSnapshot's mtime ordering.
@@ -38,10 +38,13 @@ fn snapshotIsStale(io: std.Io, abs_root: []const u8, data_dir: []const u8, alloc
     for ([_][]const u8{ abs_root, data_dir }) |base| {
         const snap_path = std.fmt.allocPrint(allocator, "{s}/codedb.snapshot", .{base}) catch return false;
         defer allocator.free(snap_path);
-        if (std.Io.Dir.cwd().statFile(io, snap_path, .{})) |st| {
-            if (!found or st.mtime.nanoseconds > snap_stat.mtime.nanoseconds) snap_stat = st;
-            found = true;
-        } else |_| {}
+        var file = std.Io.Dir.cwd().openFile(io, snap_path, .{ .allow_directory = false, .follow_symlinks = false }) catch continue;
+        project_file.prepareNoFollowFile(&file);
+        defer file.close(io);
+        if (!snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) continue;
+        const st = file.stat(io) catch continue;
+        if (!found or st.mtime.nanoseconds > snap_stat.mtime.nanoseconds) snap_stat = st;
+        found = true;
     }
     if (!found) return false;
     var dir = std.Io.Dir.cwd().openDir(io, abs_root, .{ .iterate = true }) catch return false;
@@ -101,6 +104,61 @@ fn snapshotFileMtime(io: std.Io, file: std.Io.File) ?i128 {
     return stat.mtime.nanoseconds;
 }
 
+const snapshot_drift_min: usize = 512;
+const snapshot_drift_max: usize = 4096;
+const snapshot_drift_marker = "drift.rescan";
+
+fn snapshotDriftExceedsLimit(io: std.Io, root_dir: std.Io.Dir, snap_mtime: i128, allocator: std.mem.Allocator) bool {
+    var dir = root_dir.openDir(io, ".", .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var walker = watcher.FilteredWalker.init(io, dir, allocator) catch return false;
+    defer walker.deinit();
+    const now_ns = @as(i128, cio.milliTimestamp()) * std.time.ns_per_ms;
+    var total: usize = 0;
+    var drifted: usize = 0;
+    while (walker.next() catch return false) |entry| {
+        if (watcher.shouldSkipFile(entry.path) or entry.size > watcher.max_indexed_file_bytes) continue;
+        total += 1;
+        if (entry.mtime > snap_mtime and entry.mtime <= now_ns) {
+            drifted += 1;
+            if (drifted > snapshot_drift_max) return true;
+        }
+    }
+    return drifted > std.math.clamp(total / 4, snapshot_drift_min, snapshot_drift_max);
+}
+
+fn snapshotCanLoad(io: std.Io, file: std.Io.File, current_git_head: ?[40]u8, canonical_root: []const u8, allocator: std.mem.Allocator) bool {
+    if (snapshot_mod.readSnapshotGitHeadFromFile(io, file)) |snap_head| {
+        const cur_head = current_git_head orelse return false;
+        if (!std.mem.eql(u8, &snap_head, &cur_head)) return false;
+    } else if (current_git_head != null) return false;
+    const meta = (snapshot_mod.readSectionBytesFromFile(io, file, .meta, allocator) catch return false) orelse return false;
+    defer allocator.free(meta);
+    const root_hash = snapshot_mod.parseJsonU64(meta, "root_hash") orelse return false;
+    if (root_hash != std.hash.Wyhash.hash(0, canonical_root)) return false;
+    return (snapshot_mod.parseJsonU64(meta, "file_count") orelse 1) != 0;
+}
+
+fn snapshotDriftRescanNoted(io: std.Io, dir: std.Io.Dir, snap_mtime: i128) bool {
+    const file = dir.openFile(io, snapshot_drift_marker, .{
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch return false;
+    defer file.close(io);
+    var buf: [48]u8 = undefined;
+    const n = file.readPositionalAll(io, &buf, 0) catch return false;
+    const noted = std.fmt.parseInt(i128, buf[0..n], 10) catch return false;
+    return noted == snap_mtime;
+}
+
+fn noteSnapshotDriftRescan(io: std.Io, dir: std.Io.Dir, snap_mtime: i128, allocator: std.mem.Allocator) bool {
+    var buf: [48]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{snap_mtime}) catch return false;
+    snapshot_mod.writePrivateFileAtomic(io, dir, snapshot_drift_marker, text, allocator) catch return false;
+    return true;
+}
+
 pub fn loadBestSnapshot(
     io: std.Io,
     explorer: *Explorer,
@@ -109,6 +167,20 @@ pub fn loadBestSnapshot(
     data_dir: []const u8,
     current_git_head: ?[40]u8,
     allocator: std.mem.Allocator,
+) bool {
+    return loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, current_git_head, allocator, true, false);
+}
+
+fn loadBestSnapshotChecked(
+    io: std.Io,
+    explorer: *Explorer,
+    store: *Store,
+    abs_root: []const u8,
+    data_dir: []const u8,
+    current_git_head: ?[40]u8,
+    allocator: std.mem.Allocator,
+    check_drift: bool,
+    newest_only: bool,
 ) bool {
     const root_dir = explorer.root_dir orelse return false;
     const canonical_root = explorer.root_path orelse return false;
@@ -135,9 +207,23 @@ pub fn loadBestSnapshot(
     const root_mtime = if (root_snapshot) |file| snapshotFileMtime(io, file) else null;
     const central_mtime = if (central_snapshot) |file| snapshotFileMtime(io, file) else null;
     const central_first = central_mtime != null and (root_mtime == null or central_mtime.? > root_mtime.?);
+    if (check_drift and cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null) drift: {
+        const marker_dir = central_dir orelse break :drift;
+        const central_ok = if (central_snapshot) |file| snapshotCanLoad(io, file, current_git_head, canonical_root, allocator) else false;
+        const root_ok = if (root_snapshot) |file| snapshotCanLoad(io, file, current_git_head, canonical_root, allocator) else false;
+        if (!central_ok and !root_ok) break :drift;
+        const use_central = central_ok and (central_first or !root_ok);
+        const snap_mtime = (if (use_central) central_mtime else root_mtime) orelse break :drift;
+        if (snapshotDriftRescanNoted(io, marker_dir, snap_mtime)) break :drift;
+        if (!snapshotDriftExceedsLimit(io, root_dir, snap_mtime, allocator)) break :drift;
+        if (!noteSnapshotDriftRescan(io, marker_dir, snap_mtime, allocator)) break :drift;
+        explorer.trigram_disk_reuse_blocked = true;
+        return false;
+    }
     if (central_first) {
         if (central_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
+            if (newest_only and snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) return false;
         }
         if (root_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
@@ -145,6 +231,7 @@ pub fn loadBestSnapshot(
     } else {
         if (root_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
+            if (newest_only and snapshotCanLoad(io, file, current_git_head, canonical_root, allocator)) return false;
         }
         if (central_snapshot) |file| {
             if (loadSnapshotFileIfHeadMatches(io, file, explorer, store, canonical_root, current_git_head, allocator)) return true;
@@ -245,6 +332,12 @@ const WarmupCtx = struct {
     shutdown: *std.atomic.Value(bool),
 };
 
+fn indexedFileCount(explorer: *Explorer) usize {
+    explorer.mu.lockShared();
+    defer explorer.mu.unlockShared();
+    return explorer.outlines.count();
+}
+
 fn warmupThreadMain(ctx: *WarmupCtx) void {
     const allocator = ctx.allocator;
     defer {
@@ -268,10 +361,18 @@ fn warmupThreadMain(ctx: *WarmupCtx) void {
     // the first codedb_word/search call, and persist a rebuild so the NEXT
     // process start mmap-loads it.
     const git_head = git_mod.getGitHead(ctx.abs_root, allocator) catch null;
+    const snapshot_files: ?usize = if (ctx.explorer.wordIndexCanLoadFromDisk()) indexedFileCount(ctx.explorer) else null;
     loadWordIndexFromDiskIfPresent(ctx.io, ctx.explorer, ctx.data_dir, git_head, allocator);
     if (!ctx.explorer.wordIndexIsComplete()) {
+        while (ctx.explorer.startupReconcilePending() and waited_ms < 120_000) {
+            if (ctx.shutdown.load(.acquire)) return;
+            cio.sleepMs(50);
+            waited_ms += 50;
+        }
+        if (ctx.shutdown.load(.acquire)) return;
         ctx.explorer.rebuildWordIndex() catch {};
-        if (ctx.explorer.wordIndexIsComplete()) {
+        const adoptable = if (snapshot_files) |count| count == indexedFileCount(ctx.explorer) else false;
+        if (adoptable and ctx.explorer.wordIndexIsComplete()) {
             persistWordIndexToDisk(ctx.io, ctx.explorer, ctx.data_dir, git_head);
             @import("cache_budget.zig").enforce(ctx.io, std.hash.Wyhash.hash(0, ctx.abs_root), allocator);
         }
@@ -366,8 +467,10 @@ pub fn compactMcpReadyMemory(
     explorer.releaseSecondaryIndexes();
 
     // Shrink index allocations to reclaim ArrayList over-allocation.
+    explorer.mu.lock();
     if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
     explorer.word_index.shrinkAllocations();
+    explorer.mu.unlock();
 }
 
 pub fn persistWordIndexToDisk(io: std.Io, explorer: *Explorer, data_dir: []const u8, git_head: ?[40]u8) void {
@@ -381,6 +484,12 @@ pub fn persistWordIndexToDisk(io: std.Io, explorer: *Explorer, data_dir: []const
     };
     explorer.mu.unlockShared();
     explorer.markWordIndexPersisted(generation);
+}
+
+pub fn removeIndexFile(io: std.Io, data_dir: []const u8, name: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(io, data_dir, .{ .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    dir.deleteFile(io, name) catch {};
 }
 
 pub fn wordIndexMatchesOutlines(explorer: *Explorer) bool {
@@ -476,15 +585,15 @@ pub fn coldLoadOrScan(
     // On drift, skip the load entirely and fall into the cold rescan branch,
     // which repersists a fresh snapshot so the next call is warm again.
     // CODEDB_NO_AUTO_REFRESH=1 pins the old load-only behavior.
-    const stale = cliIsQueryCmd(cmd) and
-        cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null and
-        snapshotIsStale(io, abs_root, data_dir, allocator);
+    const auto_refresh = cliIsQueryCmd(cmd) and cio.posixGetenv("CODEDB_NO_AUTO_REFRESH") == null;
+    const stale = auto_refresh and
+        snapshotIsStale(io, abs_root, data_dir, git_head, explorer.root_path orelse abs_root, allocator);
 
     // semantic-index embeds source bytes and persists their content identity;
     // it must never inherit a snapshot that can lag the live worktree.
     const force_rescan = commandForcesRescan(cmd);
     const snapshot_t0 = cio.nanoTimestamp();
-    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshot(io, explorer, store, abs_root, data_dir, git_head, allocator);
+    const snapshot_loaded = !force_rescan and !stale and loadBestSnapshotChecked(io, explorer, store, abs_root, data_dir, git_head, allocator, false, auto_refresh);
     const snapshot_elapsed = cio.nanoTimestamp() - snapshot_t0;
 
     // The word index powers codedb_word and BM25 ranked search. It must be
@@ -505,7 +614,15 @@ pub fn coldLoadOrScan(
             // terms that `word` surfaces (long / low-frequency names). Cheap
             // mmap load, mirroring the trigram load above; `word`/`mcp`
             // already load it, `search` did not.
+            const disk_usable = explorer.wordIndexCanLoadFromDisk();
             loadWordIndexFromDiskIfPresent(io, explorer, data_dir, git_head, allocator);
+            if (disk_usable and !explorer.wordIndexIsComplete()) persist_rebuilt: {
+                const sa = parseSearchArgs(args, cmd_args_start) catch break :persist_rebuilt;
+                if (sa.use_regex) break :persist_rebuilt;
+                explorer.rebuildWordIndex() catch break :persist_rebuilt;
+                persistWordIndexToDisk(io, explorer, data_dir, git_head);
+                @import("cache_budget.zig").enforce(io, std.hash.Wyhash.hash(0, abs_root), allocator);
+            }
         }
         if (std.mem.eql(u8, cmd, "word") or std.mem.eql(u8, cmd, "bench-engine") or std.mem.eql(u8, cmd, "cli-daemon")) {
             loadWordIndexFromDiskIfPresent(io, explorer, data_dir, git_head, allocator);
@@ -530,12 +647,6 @@ pub fn coldLoadOrScan(
             });
         }
     } else {
-        const disk_hdr = TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null;
-        const heads_match = blk2: {
-            const a = git_head orelse break :blk2 false;
-            const b = (disk_hdr orelse break :blk2 false).git_head orelse break :blk2 false;
-            break :blk2 std.mem.eql(u8, &a, &b);
-        };
         // Load per-project freq table before scan so pairWeight is project-aware.
         if (index_mod.readFrequencyTable(io, data_dir, allocator) catch null) |ft| {
             freq_table_heap.* = ft;
@@ -561,29 +672,48 @@ pub fn coldLoadOrScan(
         // Only needed for removeFile (incremental re-indexing), not initial scan.
         explorer.word_index.skip_file_words = true;
         if (!needs_word_index) explorer.word_index.enabled = false;
-        // For search: single-pass scan + trigram build (no re-reading files).
-        // For other commands: outline-only scan, trigrams from disk or rebuild.
+        // Keep the single-pass fast path for first cold searches; refreshing
+        // either persisted index also requires a complete new snapshot.
         const is_search = std.mem.eql(u8, cmd, "search");
+        const first_cold_search = is_search and !stale and
+            (TrigramIndex.readDiskHeader(io, data_dir, allocator) catch null) == null and
+            (WordIndex.readDiskHeader(io, data_dir, allocator) catch null) == null;
         // #546: a multi-word query ranks via BM25, which rebuilds the word index
         // from in-memory outlines/contents — the trigram-only fast scan commits
         // neither, so the first-ever cold multi-word search ranked over an empty
         // index and returned nothing. Route it through the full single-pass scan
-        // (outlines + contents + trigrams); single-token and --regex searches
-        // keep the trigram-only fast path.
-        const search_skips_outlines = blk: {
-            if (!is_search) break :blk true;
-            const sa = parseSearchArgs(args, cmd_args_start) catch break :blk true;
-            break :blk sa.use_regex or std.mem.indexOfScalar(u8, sa.query, ' ') == null;
+        // (outlines + contents + trigrams), like a regex or a literal under
+        // three bytes; other single-token searches keep the trigram-only path.
+        const cold_literal: ?[]const u8 = blk: {
+            if (!first_cold_search) break :blk null;
+            const sa = parseSearchArgs(args, cmd_args_start) catch break :blk null;
+            if (sa.use_regex or sa.query.len < 3 or std.mem.indexOfScalar(u8, sa.query, ' ') != null or
+                std.mem.findNone(u8, sa.query, "\t\n\r") == null) break :blk null;
+            break :blk sa.query;
         };
-        if (is_search and !heads_match) {
-            const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
+        if (is_search) {
+            const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, cold_literal);
             if (tmp_tri) |tri| {
-                tri.writeToDisk(io, data_dir, git_head) catch {};
-                tri.deinit();
-                std.heap.c_allocator.destroy(tri);
-                if (MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |loaded| {
+                const mapped: ?MmapTrigramIndex = blk: {
+                    tri.writeToDisk(io, data_dir, git_head) catch {
+                        removeIndexFile(io, data_dir, "trigram.lookup");
+                        break :blk null;
+                    };
+                    break :blk MmapTrigramIndex.initFromDisk(io, data_dir, allocator);
+                };
+                if (mapped) |loaded| {
+                    tri.deinit();
                     explorer.adoptTrigramIndex(.{ .mmap = loaded });
+                } else {
+                    explorer.adoptTrigramIndex(.{ .heap = tri.* });
                 }
+                std.heap.c_allocator.destroy(tri);
+            } else if (!first_cold_search) {
+                var empty = TrigramIndex.init(allocator);
+                defer empty.deinit();
+                empty.writeToDisk(io, data_dir, git_head) catch |err| {
+                    std.log.warn("could not persist empty trigram index: {}", .{err});
+                };
             }
         } else {
             try watcher.initialScan(io, store, explorer, abs_root, allocator, true);
@@ -598,19 +728,16 @@ pub fn coldLoadOrScan(
         });
 
         var release_contents_after_cache = false;
-        if (heads_match) {
-            // Verify file count then load trigram from disk via mmap
-            const current_count = @as(u32, @intCast(explorer.outlines.count()));
-            if (disk_hdr == null or current_count != disk_hdr.?.file_count or
-                !explorer.reuseTrigramFromDisk(io, data_dir, allocator))
-            {
-                explorer.rebuildTrigrams() catch {};
-                explorer.trigram_index.writeToDisk(io, data_dir, git_head) catch |err| {
-                    std.log.warn("could not persist trigram index: {}", .{err});
-                };
-            }
-        } else if (!is_search) {
-            // Cold run (non-search): persist word index, then build trigrams
+        if (!needs_word_index) {
+            const word_path = try std.fmt.allocPrint(allocator, "{s}/word.index", .{data_dir});
+            defer allocator.free(word_path);
+            std.Io.Dir.cwd().deleteFile(io, word_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => std.log.warn("could not invalidate stale word index: {}", .{err}),
+            };
+        }
+        if (!is_search) {
+            // Full scan: persist word index, then build trigrams
             // in parallel from the content already cached in Explorer.contents
             // — no second pass over the filesystem.
             if (needs_word_index) {
@@ -643,6 +770,7 @@ pub fn coldLoadOrScan(
                 }
                 if (index_profile) profile_tri_write_ns = cio.nanoTimestamp() - t_tri_write;
             }
+            if (!trigram_written) removeIndexFile(io, data_dir, "trigram.lookup");
             // Load only the index successfully written by this build. If build,
             // persistence, or mmap fails, retain contents for fallback search.
             const t_tri_mmap: i128 = if (index_profile) cio.nanoTimestamp() else 0;
