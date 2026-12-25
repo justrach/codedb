@@ -684,13 +684,15 @@ pub fn coldLoadOrScan(
         // index and returned nothing. Route it through the full single-pass scan
         // (outlines + contents + trigrams), like a regex or a literal under
         // three bytes; other single-token searches keep the trigram-only path.
-        const search_skips_outlines = blk: {
-            if (!first_cold_search) break :blk false;
-            const sa = parseSearchArgs(args, cmd_args_start) catch break :blk true;
-            break :blk !sa.use_regex and sa.query.len >= 3 and std.mem.indexOfScalar(u8, sa.query, ' ') == null;
+        const cold_literal: ?[]const u8 = blk: {
+            if (!first_cold_search) break :blk null;
+            const sa = parseSearchArgs(args, cmd_args_start) catch break :blk null;
+            if (sa.use_regex or sa.query.len < 3 or std.mem.indexOfScalar(u8, sa.query, ' ') != null or
+                std.mem.findNone(u8, sa.query, "\t\n\r") == null) break :blk null;
+            break :blk sa.query;
         };
         if (is_search) {
-            const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, search_skips_outlines);
+            const tmp_tri = try watcher.initialScanWithTrigrams(io, store, explorer, abs_root, allocator, std.heap.c_allocator, cold_literal);
             if (tmp_tri) |tri| {
                 const mapped: ?MmapTrigramIndex = blk: {
                     tri.writeToDisk(io, data_dir, git_head) catch {

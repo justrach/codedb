@@ -1349,8 +1349,8 @@ fn extractTrigramMasks(
 
 // Build a private trigram shard from a chunk of InitialScanEntry items — reads
 // each file, extracts trigrams, and inserts postings directly, all on the worker.
-// Used by the skip_outlines fast path in initialScanWithTrigrams.
-fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, build_error: *?anyerror) void {
+// Used only for a one-shot cold literal search.
+fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, literal: []const u8, build_error: *?anyerror) void {
     const index_m = @import("index.zig");
     var local = std.AutoHashMap(index_m.Trigram, index_m.PostingMask).init(std.heap.c_allocator);
     defer local.deinit();
@@ -1360,7 +1360,9 @@ fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.
         const content = (readIndexableFile(io, dir, entry.path, std.heap.c_allocator, entry.size, false) catch continue) orelse continue;
         defer std.heap.c_allocator.free(content);
         if (content.len > max_trigram_file_bytes) {
-            entry.needs_search_fallback = true;
+            // Only matches should share the per-file result budget. Check
+            // now while the bytes are available, before releasing the buffer.
+            entry.needs_search_fallback = explore_mod.indexOfCaseInsensitive(content, literal) != null;
             continue;
         }
         local.clearRetainingCapacity();
@@ -1517,7 +1519,7 @@ pub fn initialScanWithTrigrams(
     root: []const u8,
     allocator: std.mem.Allocator,
     trigram_alloc: std.mem.Allocator,
-    skip_outlines: bool,
+    cold_literal: ?[]const u8,
 ) !?*TrigramIndex {
     var owned_dir: ?std.Io.Dir = null;
     const dir = if (explorer.root_dir) |stable| blk: {
@@ -1550,8 +1552,8 @@ pub fn initialScanWithTrigrams(
     tmp_tri.index.ensureTotalCapacity(131072) catch {};
     tmp_tri.path_to_id.ensureTotalCapacity(@intCast(@min(entries.items.len, 65536))) catch {};
 
-    if (skip_outlines) {
-        try buildColdSearchTrigrams(io, tmp_tri, dir, entries.items, allocator, n_workers);
+    if (cold_literal) |literal| {
+        try buildColdSearchTrigrams(io, tmp_tri, dir, entries.items, allocator, n_workers, literal);
         // #814: a trigram-only scan has no outlines to fall back on. Keep
         // only validated text paths, after all workers have finished.
         for (entries.items) |entry| {
@@ -1575,10 +1577,10 @@ pub fn initialScanWithTrigrams(
     return tmp_tri;
 }
 
-fn buildColdSearchTrigrams(io: std.Io, tmp_tri: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, allocator: std.mem.Allocator, n_workers: usize) !void {
+fn buildColdSearchTrigrams(io: std.Io, tmp_tri: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, allocator: std.mem.Allocator, n_workers: usize, literal: []const u8) !void {
     if (n_workers == 1) {
         var build_error: ?anyerror = null;
-        readAndBuildTrigramShardWorker(io, tmp_tri, dir, entries, &build_error);
+        readAndBuildTrigramShardWorker(io, tmp_tri, dir, entries, literal, &build_error);
         if (build_error) |err| return err;
         return;
     }
@@ -1616,7 +1618,7 @@ fn buildColdSearchTrigrams(io: std.Io, tmp_tri: *TrigramIndex, dir: std.Io.Dir, 
         offset += count;
         shard.index.ensureTotalCapacity(32768) catch {};
         shard.path_to_id.ensureTotalCapacity(@intCast(count)) catch {};
-        threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, &build_errors[i] });
+        threads[i] = try std.Thread.spawn(.{}, readAndBuildTrigramShardWorker, .{ io, shard, dir, chunk, literal, &build_errors[i] });
         spawned += 1;
     }
     for (threads[0..spawned]) |thread| thread.join();
@@ -4529,7 +4531,7 @@ test "issue-806: the single-pass search scan indexes trigrams for the files it c
     var explorer = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer.deinit();
     try explorer.setRoot(io, root);
-    const tri = (try initialScanWithTrigrams(io, &store, &explorer, root, testing.allocator, std.heap.c_allocator, false)) orelse return error.TestUnexpectedResult;
+    const tri = (try initialScanWithTrigrams(io, &store, &explorer, root, testing.allocator, std.heap.c_allocator, null)) orelse return error.TestUnexpectedResult;
     defer {
         tri.deinit();
         std.heap.c_allocator.destroy(tri);

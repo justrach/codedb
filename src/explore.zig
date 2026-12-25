@@ -9718,7 +9718,7 @@ const code_char_freq: [256]u8 = blk: {
     break :blk t;
 };
 
-fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
+pub fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
 
