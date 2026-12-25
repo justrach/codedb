@@ -1351,6 +1351,18 @@ test "decomposeRegex: quantifier removes preceding char" {
     try testing.expectEqual(@as(usize, 0), q.and_trigrams.len);
 }
 
+test "issue-818: decomposeRegex skips a counted quantifier after a class or an escape" {
+    inline for (.{ "\\d{4}abc", "\\d{2,4}abc", "[0-9]{4}abc", ".{3,}abc", "\\.{2}abc", "\\d+?abc", "x\\.*abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('a', 'b', 'c')}, q.and_trigrams);
+    }
+
+    var date = try decomposeRegex("\\d{4}-\\d{2}", testing.allocator);
+    defer date.deinit();
+    try testing.expectEqual(@as(usize, 0), date.and_trigrams.len);
+}
+
 test "decomposeRegex: escaped literal preserved" {
     var q = try decomposeRegex("a\\.bc", testing.allocator);
     defer q.deinit();
