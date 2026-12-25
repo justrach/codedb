@@ -1372,6 +1372,41 @@ test "decomposeRegex: backslash-w breaks chain" {
     try testing.expectEqual(@as(usize, 2), q.and_trigrams.len);
 }
 
+test "issue-813: decomposeRegex reads escaped control characters as themselves" {
+    var q = try decomposeRegex("\\tif\\r\\nx", testing.allocator);
+    defer q.deinit();
+    // "\tif\r\nx": \ti, if and what follows, up to \r\nx
+    try testing.expectEqualSlices(Trigram, &.{
+        packTrigram('\t', 'i', 'f'),
+        packTrigram('i', 'f', '\r'),
+        packTrigram('f', '\r', '\n'),
+        packTrigram('\r', '\n', 'x'),
+    }, q.and_trigrams);
+}
+
+test "issue-813: decomposeRegex requires nothing of other escaped letters and digits" {
+    inline for (.{ "\\Adef", "\\0def", "\\fdef", "\\vdef", "\\xdef" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('d', 'e', 'f')}, q.and_trigrams);
+    }
+}
+
+test "issue-813: decomposeRegex skips the whitespace-only trigrams the index leaves out" {
+    var q = try decomposeRegex("\\t\\t\\tif", testing.allocator);
+    defer q.deinit();
+    try testing.expectEqualSlices(Trigram, &.{
+        packTrigram('\t', '\t', 'i'),
+        packTrigram('\t', 'i', 'f'),
+    }, q.and_trigrams);
+
+    // A branch without trigrams cannot be prefiltered, so nothing is
+    var alt = try decomposeRegex("\\t\\t\\t|return", testing.allocator);
+    defer alt.deinit();
+    try testing.expectEqual(@as(usize, 0), alt.and_trigrams.len);
+    try testing.expectEqual(@as(usize, 0), alt.or_groups.len);
+}
+
 test "candidatesRegex: finds files with AND trigrams" {
     var ti = TrigramIndex.init(testing.allocator);
     defer ti.deinit();
