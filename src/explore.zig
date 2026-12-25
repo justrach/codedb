@@ -2878,13 +2878,23 @@ pub const Explorer = struct {
     fn bumpSearchGen(self: *Explorer) void {
         _ = self.search_gen.fetchAdd(1, .release);
     }
+
+    /// During a cold literal search there is no outline to own this path.
+    /// Intern it for tier 3 without publishing a partial set of outlines.
+    pub fn addColdSearchFallback(self: *Explorer, path: []const u8) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.skip_trigram_files.put(try self.dep_graph.internString(path), {});
+        self.bumpSearchGen();
+    }
+
     /// Remove every skip_trigram_files entry the current trigram index
     /// covers. Caller must hold the EXCLUSIVE lock. Snapshot restore parks
     /// every file in the skip set (#507/#537 — it cannot know what a disk
     /// trigram index covers), so without this reconciliation tier 3
     /// content-scans the ENTIRE project on each fall-through query even
     /// though the loaded index already answers for those files. Keys are
-    /// borrowed from `outlines`, so removal never frees.
+    /// borrowed from `outlines` or interned, so removal never frees.
     fn pruneSkipTrigramLocked(self: *Explorer) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);

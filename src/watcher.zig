@@ -140,6 +140,7 @@ const InitialScanEntry = struct {
     size: u64,
     stat_succeeded: bool,
     skip_trigram: bool,
+    needs_search_fallback: bool = false,
 };
 
 const ParsedScanFile = struct {
@@ -1349,16 +1350,19 @@ fn extractTrigramMasks(
 // Build a private trigram shard from a chunk of InitialScanEntry items — reads
 // each file, extracts trigrams, and inserts postings directly, all on the worker.
 // Used by the skip_outlines fast path in initialScanWithTrigrams.
-fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []const InitialScanEntry, build_error: *?anyerror) void {
+fn readAndBuildTrigramShardWorker(io: std.Io, shard: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, build_error: *?anyerror) void {
     const index_m = @import("index.zig");
     var local = std.AutoHashMap(index_m.Trigram, index_m.PostingMask).init(std.heap.c_allocator);
     defer local.deinit();
     local.ensureTotalCapacity(4096) catch {};
-    for (entries) |entry| {
-        if (entry.size > max_trigram_file_bytes or shouldSkipFile(entry.path)) continue;
+    for (entries) |*entry| {
+        if (shouldSkipFile(entry.path)) continue;
         const content = (readIndexableFile(io, dir, entry.path, std.heap.c_allocator, entry.size, false) catch continue) orelse continue;
         defer std.heap.c_allocator.free(content);
-        if (content.len > max_trigram_file_bytes) continue;
+        if (content.len > max_trigram_file_bytes) {
+            entry.needs_search_fallback = true;
+            continue;
+        }
         local.clearRetainingCapacity();
         extractTrigramMasks(content, &local) catch |err| {
             build_error.* = err;
@@ -1546,27 +1550,37 @@ pub fn initialScanWithTrigrams(
     tmp_tri.index.ensureTotalCapacity(131072) catch {};
     tmp_tri.path_to_id.ensureTotalCapacity(@intCast(@min(entries.items.len, 65536))) catch {};
 
-    if (n_workers == 1) {
+    if (skip_outlines) {
+        try buildColdSearchTrigrams(io, tmp_tri, dir, entries.items, allocator, n_workers);
+        // #814: a trigram-only scan has no outlines to fall back on. Keep
+        // only validated text paths, after all workers have finished.
         for (entries.items) |entry| {
-            if (skip_outlines and entry.size > max_trigram_file_bytes) continue;
+            if (entry.needs_search_fallback) try explorer.addColdSearchFallback(entry.path);
+        }
+    } else if (n_workers == 1) {
+        for (entries.items) |entry| {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const parsed = parseInitialScanEntry(io, dir, entry, arena.allocator(), arena.allocator()) catch null;
             if (parsed) |file| {
-                if (!skip_outlines) {
-                    explorer.commitParsedFileOwnedOutline(file.path, file.content, file.outline, true, true) catch continue;
-                }
+                explorer.commitParsedFileOwnedOutline(file.path, file.content, file.outline, true, true) catch continue;
                 if (file.content.len <= max_trigram_file_bytes) {
                     tmp_tri.indexFile(file.path, file.content) catch {};
                 }
             }
         }
-        return tmp_tri;
-    }
-
-    if (!skip_outlines) {
+    } else {
         try scanParsedBatches(io, store, explorer, dir, entries.items, allocator, n_workers, null, tmp_tri, null);
-        return tmp_tri;
+    }
+    return tmp_tri;
+}
+
+fn buildColdSearchTrigrams(io: std.Io, tmp_tri: *TrigramIndex, dir: std.Io.Dir, entries: []InitialScanEntry, allocator: std.mem.Allocator, n_workers: usize) !void {
+    if (n_workers == 1) {
+        var build_error: ?anyerror = null;
+        readAndBuildTrigramShardWorker(io, tmp_tri, dir, entries, &build_error);
+        if (build_error) |err| return err;
+        return;
     }
 
     // Shards use c_allocator so no caller-provided allocator is touched from
@@ -1588,8 +1602,8 @@ pub fn initialScanWithTrigrams(
     var joined = false;
     errdefer if (!joined) for (threads[0..spawned]) |thread| thread.join();
 
-    const chunk_size = entries.items.len / n_workers;
-    const remainder = entries.items.len % n_workers;
+    const chunk_size = entries.len / n_workers;
+    const remainder = entries.len % n_workers;
 
     // Read files + build trigrams into private shards in parallel.
     var offset: usize = 0;
@@ -1598,7 +1612,7 @@ pub fn initialScanWithTrigrams(
         shards_initialized += 1;
         const extra: usize = if (i < remainder) 1 else 0;
         const count = chunk_size + extra;
-        const chunk = entries.items[offset .. offset + count];
+        const chunk = entries[offset .. offset + count];
         offset += count;
         shard.index.ensureTotalCapacity(32768) catch {};
         shard.path_to_id.ensureTotalCapacity(@intCast(count)) catch {};
@@ -1615,7 +1629,6 @@ pub fn initialScanWithTrigrams(
         shard.deinit();
         shards_deinitialized += 1;
     }
-    return tmp_tri;
 }
 
 /// Called from main thread to do the initial scan before listening.
