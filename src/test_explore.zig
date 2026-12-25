@@ -1434,6 +1434,28 @@ test "extractLines: compact on all-comment file returns empty" {
     try testing.expect(result.len == 0);
 }
 
+test "issue-819: a regex with a group finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "setValue(barbaz)\n");
+    try explorer_inst.indexFile("src/b.py", "PATTERN = '(get|set)Value'\n");
+    try explorer_inst.indexFile("src/c.py", "foo = 1\nprefix = ':set'\n");
+
+    inline for (.{ "(get|set)Value", "(foo)?barbaz", "(?:set)Value" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/a.py", results[0].path);
+    }
+}
+
 test "explorer: searchContentRegex end-to-end" {
     var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer_inst.deinit();

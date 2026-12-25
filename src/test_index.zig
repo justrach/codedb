@@ -1344,6 +1344,25 @@ test "issue-628: alternation with a no-trigram branch falls back to scan-all" {
     try testing.expectEqual(@as(usize, 1), q3.or_groups.len);
 }
 
+test "issue-819: decomposeRegex requires only what every match of a group has" {
+    // The group has branches or can be left out: only what follows is required
+    inline for (.{ "(get|set)abc", "(?:get|set)abc", "(foo)?abc", "(foo)*abc", "(foo){0,2}abc", "(x(foo|bar)y)abc", "([|)]foo|bar)abc", "(\\)foo|bar)abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{packTrigram('a', 'b', 'c')}, q.and_trigrams);
+    }
+
+    // Every match has the group: its text is required
+    inline for (.{ "(foo)abc", "(?:foo)abc", "(foo)+abc", "((foo))abc", "(foo)(a|b)?abc" }) |pattern| {
+        var q = try decomposeRegex(pattern, testing.allocator);
+        defer q.deinit();
+        try testing.expectEqualSlices(Trigram, &.{
+            packTrigram('f', 'o', 'o'),
+            packTrigram('a', 'b', 'c'),
+        }, q.and_trigrams);
+    }
+}
+
 test "decomposeRegex: quantifier removes preceding char" {
     var q = try decomposeRegex("hel+o", testing.allocator);
     defer q.deinit();
