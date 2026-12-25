@@ -1840,6 +1840,8 @@ fn rankingEnvFingerprint() u64 {
     return rankingEnvSnapshot().fp;
 }
 
+pub var debug_word_index_rebuild_hook: ?*const fn (*Explorer) void = null;
+
 pub const Explorer = struct {
     outlines: std.StringHashMap(FileOutline),
     dep_graph: DependencyGraph,
@@ -1873,6 +1875,11 @@ pub const Explorer = struct {
     /// caller is building the word index in parallel per-worker shards and will
     /// merge them after the commit loop (see watcher.initialScanWithWorkerCount).
     defer_word_index: bool = false,
+    word_index_build_mu: cio.Mutex = .{},
+    word_index_building: bool = false,
+    word_index_dirty: std.StringHashMapUnmanaged(void) = .empty,
+    word_index_dirty_lost: bool = false,
+    trigram_disk_reuse_blocked: bool = false,
     mu: cio.RwLock = .{},
     /// Per-file call-graph centrality (PageRank by default, or in-degree when
     /// CODEDB_IN_DEGREE_CENTRALITY is set). Built lazily, used as an additive
@@ -2121,6 +2128,7 @@ pub const Explorer = struct {
         if (self.co_change) |*cc| git.freeCoChange(cc, self.allocator);
         if (self.root_path) |p| self.allocator.free(p);
 
+        self.endWordIndexBuildLocked();
         self.word_index.deinit();
         self.trigram_index.deinit();
         self.skip_trigram_files.deinit();
@@ -2257,7 +2265,7 @@ pub const Explorer = struct {
         // indexFile wipes the old postings before adding new ones, and search
         // serves whatever the postings say. prior_content stays valid through
         // every fallible step because contents.put runs last.
-        errdefer if (full_index and !self.defer_word_index) {
+        errdefer if (full_index and !self.defer_word_index and self.word_index_complete) {
             if (prior_content) |old| {
                 self.word_index.indexFile(stable_path, old) catch {};
             } else {
@@ -2272,9 +2280,9 @@ pub const Explorer = struct {
             if (!self.word_index.enabled) self.word_index_complete = false;
             if (!self.word_index_complete) {
                 self.word_index_can_load_from_disk = false;
-            }
-            if (!self.defer_word_index) try self.word_index.indexFile(stable_path, content);
-            if (self.word_index_complete) {
+                self.noteWordIndexDirtyLocked(stable_path);
+            } else {
+                if (!self.defer_word_index) try self.word_index.indexFile(stable_path, content);
                 self.word_index_generation +%= 1;
             }
             if (!skip_trigram) {
@@ -2870,13 +2878,23 @@ pub const Explorer = struct {
     fn bumpSearchGen(self: *Explorer) void {
         _ = self.search_gen.fetchAdd(1, .release);
     }
+
+    /// During a cold literal search there is no outline to own this path.
+    /// Intern it for tier 3 without publishing a partial set of outlines.
+    pub fn addColdSearchFallback(self: *Explorer, path: []const u8) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.skip_trigram_files.put(try self.dep_graph.internString(path), {});
+        self.bumpSearchGen();
+    }
+
     /// Remove every skip_trigram_files entry the current trigram index
     /// covers. Caller must hold the EXCLUSIVE lock. Snapshot restore parks
     /// every file in the skip set (#507/#537 — it cannot know what a disk
     /// trigram index covers), so without this reconciliation tier 3
     /// content-scans the ENTIRE project on each fall-through query even
     /// though the loaded index already answers for those files. Keys are
-    /// borrowed from `outlines`, so removal never frees.
+    /// borrowed from `outlines` or interned, so removal never frees.
     fn pruneSkipTrigramLocked(self: *Explorer) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
@@ -2940,10 +2958,18 @@ pub const Explorer = struct {
         self.pruneSkipTrigramLocked();
     }
 
+    pub fn trigramCapBlocks(self: *Explorer, path: []const u8, cap: usize) bool {
+        self.mu.lockShared();
+        defer self.mu.unlockShared();
+        const heap = self.trigram_index.asHeap() orelse return false;
+        return heap.fileCount() >= cap and !self.trigram_index.containsFile(path);
+    }
+
     /// A snapshot and its sidecars are written separately. An interrupted scan
     /// can leave a newer sidecar with paths outside the restored project.
     /// Never prune the snapshot's fallback scan set using such a sidecar.
     pub fn reuseTrigramFromDisk(self: *Explorer, io: std.Io, data_dir: []const u8, allocator: std.mem.Allocator) bool {
+        if (self.trigram_disk_reuse_blocked) return false;
         var loaded: AnyTrigramIndex = if (idx.MmapTrigramIndex.initFromDisk(io, data_dir, allocator)) |base|
             .{ .mmap = base }
         else blk: {
@@ -3020,60 +3046,163 @@ pub const Explorer = struct {
     /// by streaming source files from the project root when the content cache
     /// was capped during fast snapshot restore.
     pub fn rebuildWordIndex(self: *Explorer) !void {
-        const source_paths = blk: {
-            self.mu.lockShared();
-            defer self.mu.unlockShared();
-
-            if (self.contents.len() == self.outlines.count()) break :blk null;
-            if (self.io == null or self.root_dir == null) return error.WordIndexIncomplete;
-
-            var paths: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (paths.items) |path| self.allocator.free(path);
-                paths.deinit(self.allocator);
-            }
-            try paths.ensureTotalCapacity(self.allocator, self.outlines.count());
-            var iter = self.outlines.keyIterator();
-            while (iter.next()) |path_ptr| {
-                paths.appendAssumeCapacity(try self.allocator.dupe(u8, path_ptr.*));
-            }
-            break :blk try paths.toOwnedSlice(self.allocator);
+        self.word_index_build_mu.lock();
+        defer self.word_index_build_mu.unlock();
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.word_index_complete) return;
+            self.word_index_building = true;
+            self.word_index_dirty_lost = false;
+        }
+        var armed = true;
+        defer if (armed) {
+            self.mu.lock();
+            self.endWordIndexBuildLocked();
+            self.mu.unlock();
         };
+
+        var rebuilt = WordIndex.init(self.allocator);
+        var published = false;
+        defer if (!published) rebuilt.deinit();
+
+        var source_paths: ?[][]u8 = null;
         defer if (source_paths) |paths| {
             for (paths) |path| self.allocator.free(path);
             self.allocator.free(paths);
         };
-
-        var rebuilt = WordIndex.init(self.allocator);
-        errdefer rebuilt.deinit();
-
-        if (source_paths) |paths| {
-            const io = self.io orelse return error.WordIndexIncomplete;
-            const dir = self.root_dir orelse return error.WordIndexIncomplete;
-            const canonical_root = self.root_path orelse return error.WordIndexIncomplete;
-            for (paths) |path| {
-                const content = try project_file.readAllocNoFollowAtRoot(io, dir, canonical_root, path, self.allocator, .limited(64 * 1024 * 1024));
-                errdefer self.allocator.free(content);
-                try rebuilt.indexFile(path, content);
-                self.allocator.free(content);
-            }
-        } else {
+        {
             self.mu.lockShared();
             defer self.mu.unlockShared();
-            var iter = self.contents.iterator();
-            while (iter.next()) |entry| {
-                try rebuilt.indexFile(entry.key_ptr.*, entry.value_ptr.*);
+            if (self.contents.len() == self.outlines.count()) {
+                var iter = self.contents.iterator();
+                while (iter.next()) |entry| try rebuilt.indexFile(entry.key_ptr.*, entry.value_ptr.*);
+            } else {
+                if (self.io == null or self.root_dir == null) return error.WordIndexIncomplete;
+                var paths: std.ArrayList([]u8) = .empty;
+                errdefer {
+                    for (paths.items) |path| self.allocator.free(path);
+                    paths.deinit(self.allocator);
+                }
+                try paths.ensureTotalCapacity(self.allocator, self.outlines.count());
+                var iter = self.outlines.keyIterator();
+                while (iter.next()) |path_ptr| paths.appendAssumeCapacity(try self.allocator.dupe(u8, path_ptr.*));
+                source_paths = try paths.toOwnedSlice(self.allocator);
             }
         }
 
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.bumpSearchGen();
-        self.word_index.deinit();
-        self.word_index = rebuilt;
-        self.word_index_generation +%= 1;
-        self.word_index_complete = true;
-        self.word_index_can_load_from_disk = false;
+        if (source_paths) |paths| {
+            var read_any = false;
+            for (paths) |path| {
+                const content = (try self.readWordIndexSource(path)) orelse {
+                    self.mu.lock();
+                    defer self.mu.unlock();
+                    self.noteWordIndexDirtyLocked(path);
+                    continue;
+                };
+                defer self.allocator.free(content);
+                read_any = true;
+                try rebuilt.indexFile(path, content);
+            }
+            if (paths.len != 0 and !read_any) return error.WordIndexIncomplete;
+        }
+
+        if (builtin.is_test) {
+            if (debug_word_index_rebuild_hook) |hook| hook(self);
+        }
+
+        var round: usize = 0;
+        while (round < 8) : (round += 1) {
+            var batch: std.StringHashMapUnmanaged(void) = blk: {
+                self.mu.lock();
+                defer self.mu.unlock();
+                if (self.word_index_dirty.count() <= 64) break :blk .empty;
+                const taken = self.word_index_dirty;
+                self.word_index_dirty = .empty;
+                break :blk taken;
+            };
+            defer {
+                var owned = batch.keyIterator();
+                while (owned.next()) |key| self.allocator.free(key.*);
+                batch.deinit(self.allocator);
+            }
+            if (batch.count() == 0) break;
+            var keys = batch.keyIterator();
+            while (keys.next()) |key| try self.replayWordIndexPath(&rebuilt, key.*);
+        }
+
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.word_index_dirty_lost) return error.WordIndexIncomplete;
+            if (self.word_index_complete) return;
+            var keys = self.word_index_dirty.keyIterator();
+            while (keys.next()) |key| {
+                const path = key.*;
+                if (!self.outlines.contains(path)) {
+                    rebuilt.removeFile(path);
+                } else if (self.contents.get(path)) |content| {
+                    try rebuilt.indexFile(path, content);
+                } else if (try self.readWordIndexSource(path)) |content| {
+                    defer self.allocator.free(content);
+                    try rebuilt.indexFile(path, content);
+                } else {
+                    rebuilt.removeFile(path);
+                }
+            }
+            self.bumpSearchGen();
+            self.word_index.deinit();
+            self.word_index = rebuilt;
+            published = true;
+            self.word_index_generation +%= 1;
+            self.word_index_complete = true;
+            self.word_index_can_load_from_disk = false;
+            self.endWordIndexBuildLocked();
+            armed = false;
+        }
+    }
+
+    fn readWordIndexSource(self: *Explorer, path: []const u8) !?[]u8 {
+        const io = self.io orelse return null;
+        const dir = self.root_dir orelse return null;
+        const canonical_root = self.root_path orelse return null;
+        return project_file.readAllocNoFollowAtRoot(io, dir, canonical_root, path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+            error.OutOfMemory, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => return err,
+            else => return null,
+        };
+    }
+
+    fn replayWordIndexPath(self: *Explorer, rebuilt: *WordIndex, path: []const u8) !void {
+        {
+            self.mu.lockShared();
+            defer self.mu.unlockShared();
+            if (!self.outlines.contains(path)) return rebuilt.removeFile(path);
+            if (self.contents.get(path)) |content| return rebuilt.indexFile(path, content);
+        }
+        const content = (try self.readWordIndexSource(path)) orelse return rebuilt.removeFile(path);
+        defer self.allocator.free(content);
+        try rebuilt.indexFile(path, content);
+    }
+
+    fn noteWordIndexDirtyLocked(self: *Explorer, path: []const u8) void {
+        if (!self.word_index_building) return;
+        const gop = self.word_index_dirty.getOrPut(self.allocator, path) catch {
+            self.word_index_dirty_lost = true;
+            return;
+        };
+        if (gop.found_existing) return;
+        gop.key_ptr.* = self.allocator.dupe(u8, path) catch {
+            _ = self.word_index_dirty.remove(path);
+            self.word_index_dirty_lost = true;
+            return;
+        };
+    }
+
+    fn endWordIndexBuildLocked(self: *Explorer) void {
+        self.word_index_building = false;
+        var keys = self.word_index_dirty.keyIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.word_index_dirty.clearAndFree(self.allocator);
     }
 
     pub fn markWordIndexIncomplete(self: *Explorer, can_load_from_disk: bool) void {
@@ -3083,6 +3212,7 @@ pub const Explorer = struct {
         self.word_index = WordIndex.init(self.allocator);
         self.word_index_complete = false;
         self.word_index_can_load_from_disk = can_load_from_disk;
+        if (self.word_index_building) self.word_index_dirty_lost = true;
     }
 
     /// Declare that the current in-memory word_index holds the complete,
@@ -3259,7 +3389,8 @@ pub const Explorer = struct {
     pub fn replaceWordIndex(self: *Explorer, word_index: WordIndex) void {
         self.mu.lock();
         defer self.mu.unlock();
-        if (word_index.id_to_path.items.len != self.outlines.count() or
+        if (self.word_index_complete or !self.word_index_can_load_from_disk or
+            word_index.id_to_path.items.len != self.outlines.count() or
             !self.containsOutlinePaths(word_index.id_to_path.items))
         {
             var stale = word_index;
@@ -3291,7 +3422,7 @@ pub const Explorer = struct {
         self.contents.remove(path);
         self.content_hashes.invalidate(path);
         self.line_offsets.invalidate(path);
-        self.word_index.removeFile(path);
+        if (self.word_index_complete) self.word_index.removeFile(path) else self.noteWordIndexDirtyLocked(path);
         self.trigram_index.removeFile(path);
 
         if (self.outlines.fetchRemove(path)) |kv| {
@@ -9587,7 +9718,7 @@ const code_char_freq: [256]u8 = blk: {
     break :blk t;
 };
 
-fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
+pub fn indexOfCaseInsensitive(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0) return 0;
     if (needle.len > haystack.len) return null;
 

@@ -21,6 +21,10 @@ const Api = struct {
 extern "c" fn dispatch_queue_create([*:0]const u8, ?Ref) ?Ref;
 extern "c" fn dispatch_sync_f(Ref, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
 extern "c" fn dispatch_release(Ref) void;
+extern "c" fn dispatch_semaphore_create(isize) ?Ref;
+extern "c" fn dispatch_semaphore_signal(Ref) isize;
+extern "c" fn dispatch_semaphore_wait(Ref, u64) isize;
+extern "c" fn dispatch_time(u64, i64) u64;
 
 // Darwin's 64-bit statfs ABI, from sys/mount.h. Restrict the optimization to
 // local filesystems whose recursive notification support is known.
@@ -72,6 +76,7 @@ pub const Stream = struct {
     exclude_path: ?*const fn ([]const u8, bool) bool = null,
     rescan: bool = false,
     fallback: bool = false,
+    ready: ?Ref = null,
 
     pub fn create(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, exclude_path: *const fn ([]const u8, bool) bool) !?*Stream {
         if (comptime builtin.os.tag != .macos) return null;
@@ -100,9 +105,11 @@ pub const Stream = struct {
         errdefer api.CFRelease(roots);
         const queue = dispatch_queue_create("codedb.filesystem", null) orelse return error.OutOfMemory;
         errdefer dispatch_release(queue);
+        const ready = dispatch_semaphore_create(0) orelse return error.OutOfMemory;
+        errdefer dispatch_release(ready);
         const self = try alloc.create(Stream);
         errdefer alloc.destroy(self);
-        self.* = .{ .alloc = alloc, .cf = cf, .fs = fs, .api = api, .stream = undefined, .dispatch = queue, .root_string = string, .roots = roots, .root = root, .pending = .init(alloc), .exclude_path = exclude_path };
+        self.* = .{ .alloc = alloc, .cf = cf, .fs = fs, .api = api, .stream = undefined, .dispatch = queue, .root_string = string, .roots = roots, .root = root, .pending = .init(alloc), .exclude_path = exclude_path, .ready = ready };
         errdefer {
             var keys = self.pending.keyIterator();
             while (keys.next()) |key| alloc.free(key.*);
@@ -133,6 +140,7 @@ pub const Stream = struct {
         dispatch_sync_f(self.dispatch, null, barrier);
         self.api.FSEventStreamRelease(self.stream);
         dispatch_release(self.dispatch);
+        if (self.ready) |ready| dispatch_release(ready);
         var it = self.pending.keyIterator();
         while (it.next()) |key| self.alloc.free(key.*);
         self.pending.deinit();
@@ -150,6 +158,8 @@ pub const Stream = struct {
         const paths: [*]const [*:0]const u8 = @ptrCast(@alignCast(paths_raw));
         self.mu.lock();
         defer self.mu.unlock();
+        const was_idle = self.idle();
+        defer if (was_idle and !self.idle()) self.signalReady();
         for (0..count) |i| {
             if (flags[i] & 0xe0 != 0) self.fallback = true; // root/mount changes
             if (flags[i] & 0x0f != 0) self.rescan = true; // dropped/coalesced history
@@ -184,6 +194,21 @@ pub const Stream = struct {
                 self.rescan = true;
             };
         }
+    }
+
+    fn idle(self: *const Stream) bool {
+        return self.pending.count() == 0 and !self.rescan and !self.fallback;
+    }
+
+    fn signalReady(self: *Stream) void {
+        if (comptime builtin.os.tag != .macos) return;
+        if (self.ready) |ready| _ = dispatch_semaphore_signal(ready);
+    }
+
+    pub fn wait(self: *Stream, timeout_ms: u64) void {
+        if (comptime builtin.os.tag != .macos) return cio.sleepMs(timeout_ms);
+        const ready = self.ready orelse return cio.sleepMs(timeout_ms);
+        _ = dispatch_semaphore_wait(ready, dispatch_time(0, @intCast(timeout_ms * std.time.ns_per_ms)));
     }
 
     pub const Drain = struct { rescan: bool, fallback: bool };
@@ -224,6 +249,7 @@ test "recursive events coalesce paths and surface dropped history and root chang
     stream.exclude_path = null;
     stream.rescan = false;
     stream.fallback = false;
+    stream.ready = null;
     defer {
         var it = stream.pending.keyIterator();
         while (it.next()) |key| t.allocator.free(key.*);
@@ -268,6 +294,7 @@ test "recursive events exclude ignored bursts before the pending cap" {
     }.check;
     stream.rescan = false;
     stream.fallback = false;
+    stream.ready = null;
     defer {
         var it = stream.pending.keyIterator();
         while (it.next()) |key| t.allocator.free(key.*);
@@ -290,4 +317,47 @@ test "recursive events exclude ignored bursts before the pending cap" {
     try t.expect(stream.pending.contains("generated.lock"));
     try t.expect(!stream.pending.contains("ignored.lock"));
     try t.expect(stream.pending.contains("ambiguous.lock"));
+}
+
+test "recursive event wait ends when a path arrives and not for coalesced paths" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var stream: Stream = undefined;
+    stream.alloc = t.allocator;
+    stream.root = @constCast("/project");
+    stream.mu = .{};
+    stream.pending = .init(t.allocator);
+    stream.exclude_path = null;
+    stream.rescan = false;
+    stream.fallback = false;
+    stream.ready = dispatch_semaphore_create(0) orelse return error.OutOfMemory;
+    defer dispatch_release(stream.ready.?);
+    defer {
+        var it = stream.pending.keyIterator();
+        while (it.next()) |key| t.allocator.free(key.*);
+        stream.pending.deinit();
+    }
+    var dirty = std.StringHashMap(void).init(t.allocator);
+    defer {
+        var it = dirty.keyIterator();
+        while (it.next()) |key| t.allocator.free(key.*);
+        dirty.deinit();
+    }
+    var timer = try cio.Timer.start();
+    stream.wait(30);
+    try t.expect(timer.read() >= 25 * std.time.ns_per_ms);
+
+    const first = [_][*:0]const u8{"/project/src/a.py"};
+    const second = [_][*:0]const u8{"/project/src/b.py"};
+    Stream.receive(undefined, &stream, 1, @ptrCast(@constCast(&first)), &.{0x00010000}, &.{1});
+    Stream.receive(undefined, &stream, 1, @ptrCast(@constCast(&second)), &.{0x00010000}, &.{2});
+    _ = timer.lap();
+    stream.wait(60_000);
+    try t.expect(timer.read() < 30_000 * std.time.ns_per_ms);
+    _ = stream.drain(&dirty);
+    try t.expectEqual(@as(u32, 2), dirty.count());
+
+    _ = timer.lap();
+    stream.wait(30);
+    try t.expect(timer.read() >= 25 * std.time.ns_per_ms);
 }

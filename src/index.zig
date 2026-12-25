@@ -2692,7 +2692,7 @@ pub const AnyTrigramIndex = union(enum) {
 
     pub fn containsFile(self: *const AnyTrigramIndex, path: []const u8) bool {
         return switch (self.*) {
-            .heap => |*h| h.file_trigrams.contains(path),
+            .heap => |*h| h.path_to_id.contains(path),
             .mmap => |*m| m.containsFile(path),
             .mmap_overlay => |*mo| (mo.base.containsFile(path) and !mo.masked.contains(path)) or
                 mo.overlay.file_trigrams.contains(path),

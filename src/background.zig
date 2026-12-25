@@ -54,8 +54,15 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
         explorer.mu.unlock();
     };
 
+    if (!initial_scan_ok) {
+        scan_done.store(true, .release);
+        mcp_server.setScanState(.ready);
+        return;
+    }
+    const must_persist = explorer.trigram_disk_reuse_blocked;
+
     // Phase gate: bail if shutting down after initial scan
-    if (shutdown.load(.acquire)) {
+    if (shutdown.load(.acquire) and !must_persist) {
         scan_done.store(true, .release);
         mcp_server.setScanState(.ready);
         return;
@@ -64,7 +71,7 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
     if (initial_scan_ok) persistWordIndexToDisk(io, explorer, data_dir, git_head);
 
     // Phase gate: bail before trigram build if shutting down
-    if (shutdown.load(.acquire)) {
+    if (shutdown.load(.acquire) and !must_persist) {
         scan_done.store(true, .release);
         mcp_server.setScanState(.ready);
         return;
@@ -103,9 +110,10 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
             }
         }
     }
+    if (!trigram_written) bootstrap.removeIndexFile(io, data_dir, "trigram.lookup");
 
     // Phase gate: bail before mmap swap if shutting down
-    if (shutdown.load(.acquire)) {
+    if (shutdown.load(.acquire) and !must_persist) {
         scan_done.store(true, .release);
         mcp_server.setScanState(.ready);
         return;
@@ -125,7 +133,7 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
         }
     }
 
-    if (shutdown.load(.acquire)) {
+    if (shutdown.load(.acquire) and !must_persist) {
         scan_done.store(true, .release);
         mcp_server.setScanState(.ready);
         return;
@@ -137,6 +145,7 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
     defer if (snap_path_3) |p| allocator.free(p);
     snapshot_mod.writeSnapshotDual(io, explorer, abs_root, snap_path_3 orelse "codedb.snapshot", allocator) catch |err| {
         std.log.warn("could not auto-write snapshot: {}", .{err});
+        snapshot_mod.writeProjectCacheSnapshot(io, explorer, explorer.root_path orelse abs_root, allocator) catch {};
     };
     const file_count = blk: {
         explorer.mu.lockShared();
@@ -147,6 +156,10 @@ pub fn scanBg(io: std.Io, store: *Store, explorer: *Explorer, root: []const u8, 
         explorer.releaseContents();
         explorer.releaseSecondaryIndexes();
     }
+    explorer.mu.lock();
+    if (explorer.trigram_index.asHeap()) |heap| heap.shrinkPostingLists();
+    explorer.word_index.shrinkAllocations();
+    explorer.mu.unlock();
     scan_done.store(true, .release);
     mcp_server.setScanState(.ready);
 }
@@ -178,6 +191,7 @@ pub fn triggerScanFromRoots(ctx: *mcp_server.DeferredScan, abs_root: []const u8)
     if (!snapshot_loaded) {
         mcp_server.setScanState(.walking);
         const scan_thread = std.Thread.spawn(.{}, deferredScanBg, .{ ctx.io, ctx.store, ctx.explorer, canonical_root, ctx.allocator, ctx.scan_done, ctx.shutdown, data_dir, ctx.telem, ctx.startup_t0 }) catch {
+            ctx.explorer.trigram_disk_reuse_blocked = false;
             ctx.triggered.store(false, .release);
             return;
         };
@@ -223,7 +237,7 @@ pub fn watcherDeferredLoop(ctx: *mcp_server.DeferredScan) void {
     while (!ctx.scan_done.load(.acquire) and !ctx.shutdown.load(.acquire)) {
         cio.sleepMs(if (ctx.lazy_start) 250 else 50);
         // Demand-driven sessions stay connected without the timed cwd scan.
-        if (ctx.lazy_start) continue;
+        if (ctx.lazy_start or ctx.shutdown.load(.acquire)) continue;
         const elapsed = cio.milliTimestamp() - t0;
         if (!fallback_attempted and elapsed >= fallback_after_ms) {
             fallback_attempted = true;
@@ -235,6 +249,7 @@ pub fn watcherDeferredLoop(ctx: *mcp_server.DeferredScan) void {
         if (fallback_attempted and elapsed >= give_up_after_ms and !ctx.triggered.load(.acquire)) {
             std.log.warn("codedb mcp: no indexable root found after {d}ms — exiting deferred mode with empty index. set CODEDB_ROOT or pass `codedb <path> mcp` to fix.", .{give_up_after_ms});
             ctx.scan_done.store(true, .release);
+            ctx.explorer.finishStartupReconcile();
             return;
         }
     }
