@@ -1463,6 +1463,28 @@ test "explorer: searchContentRegex end-to-end" {
     try testing.expect(found2);
 }
 
+test "issue-813: a regex with an escaped tab finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/a.py", "def getValue():\n\treturn 17\n");
+    try explorer_inst.indexFile("src/b.py", "def street():\n    return \"tree\"\n");
+
+    // The second is \f, which nanoregex matches as the letter f
+    inline for (.{ "\\treturn", "de\\f getValue" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/a.py", results[0].path);
+    }
+}
+
 test "explorer: searchContentRegex no match" {
     var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer_inst.deinit();

@@ -3007,8 +3007,26 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
                     if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
                     continue;
                 },
+                't', 'n', 'r' => {
+                    // Control characters nanoregex knows, as they are in the file
+                    const char: u8 = switch (next) {
+                        't' => '\t',
+                        'n' => '\n',
+                        else => '\r',
+                    };
+                    try literals.append(allocator, char);
+                    i += 2;
+                    continue;
+                },
                 else => {
-                    // Escaped literal char (e.g. \. \( \) \\ etc.)
+                    // An anchor (\A, \z), another control character (\0) or a letter
+                    // that may not stand for itself: no trigram may depend on it
+                    if (std.ascii.isAlphanumeric(next)) {
+                        try flushLiterals(allocator, &literals, &trigrams_list, &seen);
+                        i += 2;
+                        continue;
+                    }
+                    // Escaped punctuation (e.g. \. \( \) \\ etc.)
                     try literals.append(allocator, next);
                     i += 2;
                     // Check for quantifier after escaped char
@@ -3103,6 +3121,8 @@ fn flushLiterals(
 ) !void {
     if (literals.items.len >= 3) {
         for (0..literals.items.len - 2) |j| {
+            // The index leaves out trigrams of whitespace only, so no file has one.
+            if (std.mem.findNone(u8, literals.items[j..][0..3], " \t\n\r") == null) continue;
             const tri = packTrigram(
                 normalizeChar(literals.items[j]),
                 normalizeChar(literals.items[j + 1]),
