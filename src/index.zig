@@ -2869,7 +2869,6 @@ pub fn decomposeRegex(pattern: []const u8, allocator: std.mem.Allocator) !RegexQ
 
     {
         var depth: usize = 0;
-        var in_bracket = false;
         var i: usize = 0;
         while (i < pattern.len) {
             const c = pattern[i];
@@ -2878,17 +2877,8 @@ pub fn decomposeRegex(pattern: []const u8, allocator: std.mem.Allocator) !RegexQ
                 continue;
             }
             if (c == '[') {
-                in_bracket = true;
-                i += 1;
-                continue;
-            }
-            if (c == ']') {
-                in_bracket = false;
-                i += 1;
-                continue;
-            }
-            if (in_bracket) {
-                i += 1;
+                i = classClose(pattern, i);
+                if (i < pattern.len) i += 1;
                 continue;
             }
             if (c == '(') {
@@ -3028,11 +3018,7 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
         // Character class [...]
         if (c == '[') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
-            // Skip to closing ]
-            i += 1;
-            if (i < pattern.len and pattern[i] == '^') i += 1;
-            if (i < pattern.len and pattern[i] == ']') i += 1; // literal ] at start
-            while (i < pattern.len and pattern[i] != ']') : (i += 1) {}
+            i = classClose(pattern, i);
             if (i < pattern.len) i += 1; // skip ]
             // Skip quantifier after class
             if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
@@ -3104,21 +3090,31 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
     return trigrams_list.toOwnedSlice(allocator);
 }
 
+/// Locate the closing bracket (or pattern.len). As in nanoregex, a leading
+/// or escaped `]` is literal, so `|` and `)` can still be class members.
+fn classClose(pattern: []const u8, start: usize) usize {
+    var i = start + 1;
+    if (i < pattern.len and pattern[i] == '^') i += 1;
+    if (i < pattern.len and pattern[i] == ']') i += 1;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == ']') return i;
+        if (pattern[i] == '\\' and i + 1 < pattern.len) i += 1;
+    }
+    return pattern.len;
+}
+
 /// Where the group that opens at `start` ends (the index after its `)`), and
 /// whether it has a `|` of its own, outside nested groups.
 fn scanGroup(pattern: []const u8, start: usize) struct { end: usize, has_branches: bool } {
     var depth: usize = 0;
-    var in_bracket = false;
     var has_branches = false;
     var i = start;
     while (i < pattern.len) : (i += 1) {
         const c = pattern[i];
         if (c == '\\') {
             i += 1;
-        } else if (in_bracket) {
-            if (c == ']') in_bracket = false;
         } else switch (c) {
-            '[' => in_bracket = true,
+            '[' => i = classClose(pattern, i),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
