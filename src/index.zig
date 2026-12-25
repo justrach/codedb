@@ -3003,8 +3003,6 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
                     // Character class — breaks literal chain
                     try flushLiterals(allocator, &literals, &trigrams_list, &seen);
                     i += 2;
-                    // If followed by quantifier, skip it too
-                    if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
                     continue;
                 },
                 't', 'n', 'r' => {
@@ -3029,15 +3027,6 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
                     // Escaped punctuation (e.g. \. \( \) \\ etc.)
                     try literals.append(allocator, next);
                     i += 2;
-                    // Check for quantifier after escaped char
-                    if (i < pattern.len and isQuantifier(pattern[i])) {
-                        // Quantifier on single char — pop it and flush
-                        if (literals.items.len > 0) {
-                            _ = literals.pop();
-                        }
-                        try flushLiterals(allocator, &literals, &trigrams_list, &seen);
-                        i += 1;
-                    }
                     continue;
                 },
             }
@@ -3052,8 +3041,6 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
             if (i < pattern.len and pattern[i] == ']') i += 1; // literal ] at start
             while (i < pattern.len and pattern[i] != ']') : (i += 1) {}
             if (i < pattern.len) i += 1; // skip ]
-            // Skip quantifier after class
-            if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
             continue;
         }
 
@@ -3075,13 +3062,13 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
         if (c == '.') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
             i += 1;
-            if (i < pattern.len and isQuantifier(pattern[i])) i += 1;
             continue;
         }
 
-        // Quantifiers on previous char
+        // Quantifiers, also after an escape, a class or a dot
         if (isQuantifier(c)) {
-            // Remove last literal (it's now optional/repeated)
+            // Remove last literal (it's now optional/repeated); a class or a dot
+            // has already ended the run and leaves none
             if (literals.items.len > 0) {
                 _ = literals.pop();
             }

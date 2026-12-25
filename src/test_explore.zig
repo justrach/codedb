@@ -3035,6 +3035,27 @@ test "resolveCallees: resolves call sites in a function body to their definition
     try testing.expect(saw_other);
 }
 
+test "issue-818: a counted quantifier after a class finds its match beside a decoy file" {
+    var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
+    defer explorer_inst.deinit();
+
+    try explorer_inst.indexFile("src/dates.py", "released = '2026-12-25'\n");
+    try explorer_inst.indexFile("src/pattern.py", "DATE = '[0-9]{4}-[0-9]{2}'\n");
+
+    inline for (.{ "\\d{4}-\\d{2}", "[0-9]{4}-[0-9]{2}" }) |pattern| {
+        const results = try explorer_inst.searchContentRegex(pattern, testing.allocator, 10);
+        defer {
+            for (results) |r| {
+                testing.allocator.free(r.line_text);
+                testing.allocator.free(r.path);
+            }
+            testing.allocator.free(results);
+        }
+        try testing.expectEqual(@as(usize, 1), results.len);
+        try testing.expectEqualStrings("src/dates.py", results[0].path);
+    }
+}
+
 test "issue-528: searchContentRegex surfaces invalid regex as error" {
     var explorer_inst = Explorer.init(testing.allocator, Explorer.DEFAULT_CONTENT_CACHE_CAPACITY);
     defer explorer_inst.deinit();
