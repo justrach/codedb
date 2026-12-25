@@ -3039,8 +3039,22 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
             continue;
         }
 
-        // Grouping parens — just skip them, process contents
-        if (c == '(' or c == ')') {
+        // Group: its contents are only required when it has a single branch and
+        // cannot be left out
+        if (c == '(') {
+            try flushLiterals(allocator, &literals, &trigrams_list, &seen);
+            const group = scanGroup(pattern, i);
+            const optional = group.end < pattern.len and isQuantifier(pattern[group.end]) and pattern[group.end] != '+';
+            if (group.has_branches or optional) {
+                i = group.end;
+            } else {
+                i += 1;
+                if (std.mem.startsWith(u8, pattern[i..], "?:")) i += 2;
+            }
+            continue;
+        }
+
+        if (c == ')') {
             try flushLiterals(allocator, &literals, &trigrams_list, &seen);
             i += 1;
             continue;
@@ -3088,6 +3102,35 @@ fn extractLiteralTrigrams(pattern: []const u8, allocator: std.mem.Allocator) ![]
     try flushLiterals(allocator, &literals, &trigrams_list, &seen);
 
     return trigrams_list.toOwnedSlice(allocator);
+}
+
+/// Where the group that opens at `start` ends (the index after its `)`), and
+/// whether it has a `|` of its own, outside nested groups.
+fn scanGroup(pattern: []const u8, start: usize) struct { end: usize, has_branches: bool } {
+    var depth: usize = 0;
+    var in_bracket = false;
+    var has_branches = false;
+    var i = start;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
+        if (c == '\\') {
+            i += 1;
+        } else if (in_bracket) {
+            if (c == ']') in_bracket = false;
+        } else switch (c) {
+            '[' => in_bracket = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if (depth == 0) return .{ .end = i + 1, .has_branches = has_branches };
+            },
+            '|' => if (depth == 1) {
+                has_branches = true;
+            },
+            else => {},
+        }
+    }
+    return .{ .end = pattern.len, .has_branches = has_branches };
 }
 
 fn isQuantifier(c: u8) bool {
